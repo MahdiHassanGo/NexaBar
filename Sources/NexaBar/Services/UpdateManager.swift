@@ -109,7 +109,11 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
     @Published var lastCheckDate: Date? = nil
     @Published var errorMessage: String? = nil
     @Published var showUpdateSheet: Bool = false
+    @Published var whatsNewVersion: String = ""
+    @Published var whatsNewBody: String = ""
+    @Published var showWhatsNewSheet: Bool = false
 
+    private var pendingInstallRelease: UpdateInfo?
     private let repoOwner = "MahdiHassanGo"
     private let repoName = "NexaBar"
     private var downloadTask: URLSessionDownloadTask?
@@ -131,11 +135,22 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         set { UserDefaults.standard.set(newValue, forKey: "autoCheckUpdates") }
     }
 
+    var isAutoInstallEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "autoInstallUpdates") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "autoInstallUpdates") }
+    }
+
     override init() {
         super.init()
+        UserDefaults.standard.register(defaults: [
+            "autoCheckUpdates": true,
+            "autoInstallUpdates": true
+        ])
     }
 
     func start() {
+        checkWhatsNewOnLaunch()
+
         guard isAutoCheckEnabled else { return }
 
         // Initial background check 4 seconds after launch
@@ -235,7 +250,12 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
                     // Strictly newer release available: directly target the newest release
                     self.availableRelease = updateInfo
                     self.status = .updateAvailable(release: updateInfo)
-                    if isUserInitiated {
+
+                    if self.isAutoInstallEnabled && !isUserInitiated {
+                        // Silent background auto-update: do not ask, update automatically!
+                        self.showUpdateSheet = false
+                        self.downloadAndInstallUpdate(release: updateInfo)
+                    } else if isUserInitiated {
                         self.showUpdateSheet = true
                     }
                 } else {
@@ -261,6 +281,7 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             return
         }
 
+        self.pendingInstallRelease = release
         status = .downloading(progress: 0.0)
         downloadProgress = 0.0
         errorMessage = nil
@@ -306,6 +327,12 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         do {
             try FileManager.default.moveItem(at: location, to: destinationURL)
             Task { @MainActor in
+                let rel = self.pendingInstallRelease ?? self.availableRelease
+                if let rel {
+                    UserDefaults.standard.set(rel.version, forKey: "pendingWhatsNewVersion")
+                    UserDefaults.standard.set(rel.body, forKey: "pendingWhatsNewBody")
+                    UserDefaults.standard.set(true, forKey: "showWhatsNewOnLaunch")
+                }
                 self.performInstall(dmgURL: destinationURL)
             }
         } catch {
@@ -397,6 +424,75 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
             // Fallback: reveal DMG in Finder
             NSWorkspace.shared.open(dmgURL)
             status = .failed(error: "Auto-install failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Post-Update What's New Notification
+    func checkWhatsNewOnLaunch() {
+        let hasPending = UserDefaults.standard.bool(forKey: "showWhatsNewOnLaunch")
+        let lastSeenVersion = UserDefaults.standard.string(forKey: "lastSeenAppVersion") ?? ""
+        let current = currentVersion
+
+        let isNewVersion = !lastSeenVersion.isEmpty && SemanticVersion(current) > SemanticVersion(lastSeenVersion)
+        let shouldShow = hasPending || isNewVersion
+
+        if shouldShow {
+            UserDefaults.standard.set(false, forKey: "showWhatsNewOnLaunch")
+            UserDefaults.standard.set(current, forKey: "lastSeenAppVersion")
+
+            let version = UserDefaults.standard.string(forKey: "pendingWhatsNewVersion") ?? current
+            let savedBody = UserDefaults.standard.string(forKey: "pendingWhatsNewBody") ?? ""
+
+            if !savedBody.isEmpty {
+                self.whatsNewVersion = version
+                self.whatsNewBody = savedBody
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    WhatsNewWindowController.shared.show(version: version, body: savedBody)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let fetchedBody = await self.fetchReleaseNotes(for: current) ?? ""
+                    self.whatsNewVersion = current
+                    self.whatsNewBody = fetchedBody
+                    if !fetchedBody.isEmpty {
+                        UserDefaults.standard.set(fetchedBody, forKey: "pendingWhatsNewBody")
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        WhatsNewWindowController.shared.show(version: current, body: fetchedBody)
+                    }
+                }
+            }
+        } else if lastSeenVersion.isEmpty {
+            UserDefaults.standard.set(current, forKey: "lastSeenAppVersion")
+        }
+    }
+
+    func fetchReleaseNotes(for version: String) async -> String? {
+        let tag = version.hasPrefix("v") ? version : "v\(version)"
+        guard let url = URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/tags/\(tag)") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
+        req.setValue("NexaBar-App", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 10
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
+            return nil
+        }
+        return release.body
+    }
+
+    func showLatestPatchNotes() {
+        let current = currentVersion
+        let savedBody = UserDefaults.standard.string(forKey: "pendingWhatsNewBody") ?? ""
+        if !savedBody.isEmpty {
+            WhatsNewWindowController.shared.show(version: current, body: savedBody)
+        } else {
+            Task { @MainActor in
+                let fetched = await fetchReleaseNotes(for: current) ?? ""
+                WhatsNewWindowController.shared.show(version: current, body: fetched)
+            }
         }
     }
 }

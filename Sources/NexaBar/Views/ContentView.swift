@@ -54,6 +54,13 @@ struct ContentView: View {
             UpdateView(updateManager: state.updateManager)
                 .preferredColorScheme(NexaTheme.colorScheme(for: appearance))
         }
+        .sheet(isPresented: $state.updateManager.showWhatsNewSheet) {
+            WhatsNewView(
+                version: state.updateManager.whatsNewVersion.isEmpty ? state.updateManager.currentVersion : state.updateManager.whatsNewVersion,
+                bodyText: state.updateManager.whatsNewBody,
+                onDismiss: { state.updateManager.showWhatsNewSheet = false }
+            )
+        }
         .onAppear { if menuBarMode == "full" { menuBarMode = "balanced" } }
     }
 
@@ -379,6 +386,7 @@ private struct NexaUpdateBanner: View {
 private struct NexaUpdateSettings: View {
     @ObservedObject var updateManager: UpdateManager
     @AppStorage("autoCheckUpdates") private var autoCheck = true
+    @AppStorage("autoInstallUpdates") private var autoInstall = true
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack {
@@ -390,9 +398,26 @@ private struct NexaUpdateSettings: View {
             if let error = updateManager.errorMessage {
                 Text(error).font(.system(size: 10.5)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
-                Toggle("Automatic checks", isOn: $autoCheck).toggleStyle(.checkbox).font(.system(size: 11))
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Automatic background updates", isOn: $autoInstall)
+                    .toggleStyle(.checkbox).font(.system(size: 11))
+                Text("Updates install silently in the background and show the patch notes upon restart.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    updateManager.showLatestPatchNotes()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                        Text("What’s new")
+                    }
+                }
+                .buttonStyle(NexaButtonStyle())
+                .help("View patch notes for v\(updateManager.currentVersion)")
+
                 Spacer()
+
                 if updateManager.availableRelease != nil {
                     Button("View update") { updateManager.showUpdateSheet = true }.buttonStyle(NexaButtonStyle(prominent: true))
                 } else {

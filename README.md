@@ -16,7 +16,10 @@ NexaBar is a native macOS menu-bar utility combining real-time hardware monitori
 - **🔊 Per-App Audio Mixer**: Individual volume controls for running applications (Brave, Chrome, Discord, Spotify, Teams, etc.) using macOS CoreAudio process taps (`AudioHardwareCreateProcessTap`) and device switching.
 - **🎧 Device Output Selector**: Instantly switch output between AirPods, Speakers, HDMI, or HiFi DACs with one click.
 - **📋 Rich Clipboard History**: Persistent text & image history with thumbnail previews, 24-hour auto-retention, and global `Cmd + Shift + V` hotkey toggle.
-- **📸 Screenshot Capture**: Quick interactive area selection straight to clipboard and history.
+- **📸 Screenshot Sync & Capture**:
+  - **Auto-Sync `⌘⇧4`**: Automatically detects macOS native screenshots, copies them directly to system clipboard, and registers them into NexaBar history without manual copying.
+  - **Global Hotkey `⌥⌘4`**: Press Option + Command + 4 anywhere to select and copy an area to clipboard with zero delay.
+  - **1-Click Viewfinder**: Quick capture buttons directly inside the clipboard popover (`⌘⇧V`), clipboard panel, and status bar menu.
 - **⚙️ Distinct Menu Bar Metric Icons & Layouts**:
   - **Balanced**: Displays CPU, RAM, SSD Storage, and Internet transfer speed, each with their own identifying SF Symbol icon (`cpu`, `memorychip`, `internaldrive`, `network`).
   - **Compact**: Space-saving dual layout featuring CPU and RAM with individual icons.

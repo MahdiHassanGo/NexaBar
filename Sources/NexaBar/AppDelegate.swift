@@ -184,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addItem("Capture Selection → Clipboard (⌥⌘4)", action: #selector(captureSelection))
         addItem("Open Activity Monitor", action: #selector(openActivityMonitor))
         addItem("Check for Updates...", action: #selector(checkForUpdatesFromMenu))
+        addItem("What’s New in NexaBar...", action: #selector(showWhatsNewFromMenu))
         menu.addItem(.separator())
         addItem("Quit NexaBar", action: #selector(quitApp), key: "q")
 
@@ -197,6 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor @objc private func checkForUpdatesFromMenu() {
         state.updateManager.checkForUpdates(isUserInitiated: true)
         openPopoverFromMenu()
+    }
+
+    @MainActor @objc private func showWhatsNewFromMenu() {
+        state.updateManager.showLatestPatchNotes()
     }
 
     @MainActor @objc private func openPopoverFromMenu() {
