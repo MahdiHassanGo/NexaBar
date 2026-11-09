@@ -181,7 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addItem("Open NexaBar", action: #selector(openPopoverFromMenu))
         addItem("Clipboard History (⌘⇧V)", action: #selector(openClipboardFromMenu))
         menu.addItem(.separator())
-        addItem("Capture Selection → Clipboard", action: #selector(captureSelection))
+        addItem("Capture Selection → Clipboard (⌥⌘4)", action: #selector(captureSelection))
         addItem("Open Activity Monitor", action: #selector(openActivityMonitor))
         addItem("Check for Updates...", action: #selector(checkForUpdatesFromMenu))
         menu.addItem(.separator())

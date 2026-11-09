@@ -47,10 +47,23 @@ struct NexaClipboardBrowser: View {
 
     private var controls: some View {
         VStack(spacing: 12) {
-            HStack {
+            HStack(spacing: 10) {
                 Text("Your recent copies").font(.system(size: 12, weight: .medium))
                 Spacer()
+                Button {
+                    state.captureSelection()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "viewfinder").font(.system(size: 10))
+                        Text("Capture").font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(NexaTheme.accent)
+                }
+                .buttonStyle(.plain)
+                .help("Capture screen area to clipboard (⌥⌘4)")
+
                 if !state.clipboardItems.isEmpty {
+                    Rectangle().fill(Color.primary.opacity(0.1)).frame(width: 1, height: 10)
                     Button("Clear all") { confirmClear = true }
                         .buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(.secondary)
                 }
@@ -122,7 +135,15 @@ private struct NexaClipboardRow: View {
                     }
                     VStack(alignment: .leading, spacing: 5) {
                         if item.type == .image {
-                            Text("Copied image").font(.system(size: 12, weight: .medium))
+                            HStack(spacing: 5) {
+                                Text(item.isScreenshot == true ? "Screenshot" : "Copied image")
+                                    .font(.system(size: 12, weight: .medium))
+                                if item.isScreenshot == true {
+                                    Image(systemName: "camera.viewfinder")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(NexaTheme.accent)
+                                }
+                            }
                             Text(imageDetail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                         } else {
                             Text((item.text ?? "").replacingOccurrences(of: "\n", with: " "))

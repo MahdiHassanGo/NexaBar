@@ -123,7 +123,7 @@ final class UpdateManager: NSObject, ObservableObject, URLSessionDownloadDelegat
         if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !version.isEmpty {
             return version
         }
-        return "4.1.0"
+        return "4.2.0"
     }
 
     var isAutoCheckEnabled: Bool {

@@ -14,6 +14,7 @@ struct ClipboardItem: Identifiable, Codable, Equatable {
     let width: Int?
     let height: Int?
     let fileSize: String?
+    let isScreenshot: Bool?
     let createdAt: Date
 
     init(text: String, createdAt: Date = Date()) {
@@ -24,10 +25,11 @@ struct ClipboardItem: Identifiable, Codable, Equatable {
         self.width = nil
         self.height = nil
         self.fileSize = nil
+        self.isScreenshot = nil
         self.createdAt = createdAt
     }
 
-    init(imageFileName: String, width: Int, height: Int, fileSize: String, createdAt: Date = Date()) {
+    init(imageFileName: String, width: Int, height: Int, fileSize: String, isScreenshot: Bool = false, createdAt: Date = Date()) {
         self.id = UUID()
         self.type = .image
         self.text = nil
@@ -35,6 +37,7 @@ struct ClipboardItem: Identifiable, Codable, Equatable {
         self.width = width
         self.height = height
         self.fileSize = fileSize
+        self.isScreenshot = isScreenshot
         self.createdAt = createdAt
     }
 }
@@ -121,6 +124,60 @@ final class ClipboardManager: @unchecked Sendable {
         }
 
         return didChange
+    }
+
+    /// Import an image file (e.g. from macOS screenshot capture) into NexaBar clipboard history
+    /// and optionally copy it directly to NSPasteboard.general
+    @discardableResult
+    func importImage(from url: URL, isScreenshot: Bool = true, copyToPasteboard: Bool = true) -> ClipboardItem? {
+        guard let image = NSImage(contentsOf: url),
+              let tiffData = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiffData),
+              let pngData = bitmap.representation(using: .png, properties: [:]) else {
+            return nil
+        }
+
+        let width = Int(bitmap.pixelsWide)
+        let height = Int(bitmap.pixelsHigh)
+        let sizeFormatted = ByteFormatter.bytes(Int64(pngData.count))
+
+        // Check if top item is already this identical image (e.g. within 2.5 seconds)
+        if let first = items.first, first.type == .image,
+           first.width == width, first.height == height,
+           abs(first.createdAt.timeIntervalSinceNow) < 2.5 {
+            if copyToPasteboard {
+                pasteboard.clearContents()
+                pasteboard.writeObjects([image])
+                lastChangeCount = pasteboard.changeCount
+            }
+            return first
+        }
+
+        let fileName = "\(UUID().uuidString).png"
+        let fileURL = imagesDirectory.appendingPathComponent(fileName)
+
+        do {
+            try pngData.write(to: fileURL)
+            let newItem = ClipboardItem(
+                imageFileName: fileName,
+                width: width,
+                height: height,
+                fileSize: sizeFormatted,
+                isScreenshot: isScreenshot
+            )
+            items.insert(newItem, at: 0)
+            trimAndSave()
+
+            if copyToPasteboard {
+                pasteboard.clearContents()
+                pasteboard.writeObjects([image])
+                lastChangeCount = pasteboard.changeCount
+            }
+
+            return newItem
+        } catch {
+            return nil
+        }
     }
 
     func copy(_ item: ClipboardItem) {

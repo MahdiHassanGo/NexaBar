@@ -34,6 +34,7 @@ final class AppState: ObservableObject {
     private let audio = AudioController()
     private let appAudio = AppAudioController()
     private let screenshot = ScreenshotController()
+    private let screenshotWatcher = ScreenshotWatcher()
     private let hotkey = HotKeyManager.shared
     private let worker = DispatchQueue(label: "com.nexabar.monitor", qos: .utility)
     private var monitorTimer: Timer?
@@ -148,11 +149,32 @@ final class AppState: ObservableObject {
         refreshLaunchAtLogin()
         setupAudioListeners()
 
-        // Register Global Hotkey Cmd+Shift+V -> Opens Clipboard History directly
-        hotkey.onTrigger = { [weak self] in
-            self?.onRequestToggleClipboard?()
+        // Register Global Hotkeys:
+        // ⌘⇧V -> Opens Clipboard History directly
+        // ⌥⌘4 -> Captures selection directly to clipboard (if enabled)
+        hotkey.onTrigger = { [weak self] actionId in
+            if actionId == HotKeyActionID.toggleClipboard.rawValue {
+                self?.onRequestToggleClipboard?()
+            } else if actionId == HotKeyActionID.captureSelection.rawValue {
+                self?.captureSelection()
+            }
         }
-        hotkey.registerDefaultShortcut()
+        hotkey.registerDefaultShortcuts()
+
+        // Start watching macOS screenshot directories (e.g. ⌘⇧4)
+        screenshotWatcher.onScreenshotDetected = { [weak self] fileURL in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let autoSync = UserDefaults.standard.object(forKey: "autoSyncScreenshots") as? Bool ?? true
+                guard autoSync else { return }
+
+                if let _ = self.clipboard.importImage(from: fileURL, isScreenshot: true, copyToPasteboard: true) {
+                    self.clipboardItems = self.clipboard.items
+                    self.showToast("Screenshot copied to clipboard")
+                }
+            }
+        }
+        screenshotWatcher.start()
 
         monitorTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refreshMonitor() }
@@ -180,7 +202,8 @@ final class AppState: ObservableObject {
         clipboardTimer = nil
         volumeTimer = nil
         removeAudioListeners()
-        hotkey.unregister()
+        screenshotWatcher.stop()
+        hotkey.unregisterAll()
         appAudio.stop()
         updateManager.stop()
     }
@@ -264,8 +287,20 @@ final class AppState: ObservableObject {
     }
 
     func refreshClipboard(force: Bool = false) {
+        screenshotWatcher.poll()
         if clipboard.poll(force: force) {
             clipboardItems = clipboard.items
+        }
+    }
+
+    func setCaptureHotKey(enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "enableCaptureHotKey")
+        if enabled {
+            hotkey.registerCaptureShortcut()
+            showToast("Capture shortcut (⌥⌘4) enabled")
+        } else {
+            hotkey.unregisterCaptureShortcut()
+            showToast("Capture shortcut disabled")
         }
     }
 

@@ -16,13 +16,22 @@ struct StandaloneClipboardView: View {
                     Text("Pick up where you left off.").font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    onSelect?()
+                    state.captureSelection()
+                } label: {
+                    Image(systemName: "viewfinder").foregroundStyle(NexaTheme.accent)
+                }
+                .buttonStyle(NexaIconButtonStyle())
+                .help("Capture area to clipboard (⌥⌘4)")
+                .accessibilityLabel("Capture area to clipboard")
                 Button { onSelect?() } label: { Image(systemName: "xmark").foregroundStyle(.secondary) }
                     .buttonStyle(NexaIconButtonStyle()).help("Close (Esc)").accessibilityLabel("Close clipboard")
             }.padding(18)
             NexaClipboardBrowser(scrolls: true, focusOnAppear: true, onCopy: onSelect)
                 .padding(.horizontal, 16)
             HStack {
-                Text("Return to copy · Esc to close").font(.system(size: 10)).foregroundStyle(.secondary)
+                Text("Return to copy · Esc to close · ⌥⌘4 Capture").font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
                 Text("⌘⇧V").font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 4)

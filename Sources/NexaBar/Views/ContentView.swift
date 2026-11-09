@@ -19,6 +19,8 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("menuBarMode") private var menuBarMode = "compact"
     @AppStorage("nexaAppearance") private var appearance = "system"
+    @AppStorage("autoSyncScreenshots") private var autoSyncScreenshots = true
+    @AppStorage("enableCaptureHotKey") private var enableCaptureHotKey = true
     @State private var selectedTab: NexaTab = .overview
 
     var body: some View {
@@ -274,6 +276,37 @@ struct ContentView: View {
                     Text("Keep your tools one click away.").font(.system(size: 10.5)).foregroundStyle(.secondary)
                 }
             }.toggleStyle(.switch).controlSize(.small).padding(16).nexaCard()
+
+            NexaSectionHeading(title: "Screenshots & Clipboard")
+            VStack(alignment: .leading, spacing: 14) {
+                Toggle(isOn: $autoSyncScreenshots) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Auto-copy Mac screenshots (⌘⇧4)").font(.system(size: 12, weight: .medium))
+                        Text("Screenshots taken with macOS shortcuts are automatically copied and added to your clipboard history.").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    }
+                }.toggleStyle(.switch).controlSize(.small)
+
+                Divider().opacity(0.5)
+
+                Toggle(isOn: Binding(
+                    get: { enableCaptureHotKey },
+                    set: { val in
+                        enableCaptureHotKey = val
+                        state.setCaptureHotKey(enabled: val)
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("NexaBar capture shortcut").font(.system(size: 12, weight: .medium))
+                            Text("⌥⌘4").font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        Text("Press ⌥⌘4 anytime to select and copy an area directly to clipboard.").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    }
+                }.toggleStyle(.switch).controlSize(.small)
+            }.padding(16).nexaCard()
+
             NexaUpdateSettings(updateManager: state.updateManager)
         }
     }
@@ -288,6 +321,12 @@ struct ContentView: View {
                     Text("Clipboard").font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain).help("Open clipboard history")
+            Button { state.captureSelection() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "viewfinder").font(.system(size: 10))
+                    Text("Capture").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }.buttonStyle(.plain).help("Capture area to clipboard (⌥⌘4)")
             Spacer()
             Button {
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
