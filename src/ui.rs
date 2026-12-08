@@ -626,11 +626,15 @@ pub fn build_notes_window(
     );
     let tv = NSTextView::initWithFrame(
         mtm.alloc(),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w - 64.0, 300.0)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w - 68.0, 296.0)),
     );
     tv.setEditable(false);
     tv.setSelectable(true);
     tv.setDrawsBackground(false);
+    tv.setVerticallyResizable(true);
+    tv.setHorizontallyResizable(false);
+    tv.setMinSize(NSSize::new(0.0, 296.0));
+    tv.setMaxSize(NSSize::new(w - 68.0, f64::MAX));
     tv.setTextColor(Some(&ns_color(pal.ink, 1.0)));
     tv.setFont(Some(&NSFont::systemFontOfSize(12.0)));
     let clean_body = if body_text.trim().is_empty() {
@@ -639,6 +643,7 @@ pub fn build_notes_window(
         body_text.trim()
     };
     tv.setString(&NSString::from_str(clean_body));
+    tv.sizeToFit();
     let sv = make_scroll_view(
         mtm,
         NSRect::new(NSPoint::new(10.0, 10.0), NSSize::new(w - 68.0, 296.0)),

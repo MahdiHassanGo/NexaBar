@@ -19,7 +19,7 @@ use crate::ui::{
 use crate::updater::{self, UpdateInfo, UpdateStatus};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSControlTextEditingDelegate, NSEvent, NSEventMask, NSFont, NSImage,
@@ -32,6 +32,7 @@ use objc2_foundation::{
     NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSTimer, NSURL,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
@@ -266,8 +267,14 @@ pub struct AppController {
 
     main_actions: Vec<Action>,
     clip_actions: Vec<Action>,
+    slider_labels: HashMap<isize, Retained<NSTextField>>,
+    main_clip_doc: Option<Retained<FlippedView>>,
+    main_clip_start_y: f64,
     main_clip_list_container: Option<Retained<FlippedView>>,
+    main_clip_count_label: Option<Retained<NSTextField>>,
     clip_list_container: Option<Retained<FlippedView>>,
+    clip_count_label: Option<Retained<NSTextField>>,
+    toast_view: Option<Retained<FlippedView>>,
 
     toast_message: Option<String>,
     toast_until: Option<Instant>,
@@ -336,8 +343,14 @@ impl AppController {
             clip_search: String::new(),
             main_actions: Vec::new(),
             clip_actions: Vec::new(),
+            slider_labels: HashMap::new(),
+            main_clip_doc: None,
+            main_clip_start_y: 0.0,
             main_clip_list_container: None,
+            main_clip_count_label: None,
             clip_list_container: None,
+            clip_count_label: None,
+            toast_view: None,
             toast_message: None,
             toast_until: None,
             update_status: UpdateStatus::Idle,
@@ -511,10 +524,12 @@ impl AppController {
                 clip_changed = true;
             }
             if clip_changed {
-                if self.popover.isShown()
-                    && matches!(self.selected_tab, Tab::Overview | Tab::Clipboard)
-                {
-                    self.rebuild_main_ui();
+                if self.popover.isShown() {
+                    if self.selected_tab == Tab::Overview {
+                        self.rebuild_main_ui();
+                    } else if self.selected_tab == Tab::Clipboard {
+                        self.rebuild_main_list_only();
+                    }
                 }
                 if self.clipboard_popover.isShown() {
                     self.rebuild_clip_list_only();
@@ -522,14 +537,12 @@ impl AppController {
             }
         }
 
-        // 4. Toast expiration
+        // 4. Toast expiration (update overlay directly without rebuilding UI)
         if let Some(until) = self.toast_until {
             if Instant::now() >= until {
                 self.toast_message = None;
                 self.toast_until = None;
-                if self.popover.isShown() {
-                    self.rebuild_main_ui();
-                }
+                self.render_toast_overlay();
             }
         }
 
@@ -543,8 +556,14 @@ impl AppController {
                         self.rebuild_main_ui();
                     }
                 }
-                BgMessage::AudioRefreshed(devs, apps) => {
+                BgMessage::AudioRefreshed(devs, mut apps) => {
                     self.audio_devices = devs;
+                    for a in &mut apps {
+                        if let Some(cur) = self.app_audio_items.iter().find(|c| c.bundle_id == a.bundle_id) {
+                            a.volume = cur.volume;
+                            a.is_muted = cur.is_muted;
+                        }
+                    }
                     self.app_audio_items = apps;
                     if self.popover.isShown()
                         && matches!(self.selected_tab, Tab::Overview | Tab::Sound)
@@ -677,8 +696,45 @@ impl AppController {
         self.toast_message = Some(msg.to_string());
         self.toast_until = Some(Instant::now() + Duration::from_millis(1800));
         if self.popover.isShown() {
-            self.rebuild_main_ui();
+            self.render_toast_overlay();
         }
+    }
+
+    fn render_toast_overlay(&mut self) {
+        if let Some(old) = self.toast_view.take() {
+            old.removeFromSuperview();
+        }
+        let Some(ref msg) = self.toast_message else {
+            return;
+        };
+        let pal = self.palette();
+        let toast_w = (msg.len() as f64 * 6.5 + 36.0).clamp(130.0, PANEL_WIDTH - 40.0);
+        let pill = FlippedView::new(
+            self.mtm,
+            NSRect::new(
+                NSPoint::new((PANEL_WIDTH - toast_w) * 0.5, 12.0),
+                NSSize::new(toast_w, 30.0),
+            ),
+        );
+        style_layer(
+            &pill,
+            Some((pal.card, 0.98)),
+            15.0,
+            Some((pal.accent, 0.45, 1.0)),
+        );
+        let lbl = make_label(
+            self.mtm,
+            NSRect::new(NSPoint::new(10.0, 7.0), NSSize::new(toast_w - 20.0, 16.0)),
+            msg,
+            11.0,
+            true,
+            false,
+            ns_color(pal.ink, 1.0),
+            NSTextAlignment::Center,
+        );
+        pill.addSubview(&lbl);
+        self.main_root.addSubview(&pill);
+        self.toast_view = Some(pill);
     }
 
     fn refresh_status_item(&mut self) {
@@ -922,6 +978,9 @@ impl AppController {
     }
 
     fn show_whats_new_window(&mut self, ver: &str, body: &str) {
+        if let Some(old) = self.whats_new_win.take() {
+            old.close();
+        }
         let pal = self.palette();
         let win = build_notes_window(
             self.mtm,
@@ -949,6 +1008,9 @@ impl AppController {
     }
 
     fn show_update_window(&mut self) {
+        if let Some(old) = self.update_win.take() {
+            old.close();
+        }
         let Some(ref rel) = self.available_release else {
             return;
         };
@@ -1090,12 +1152,14 @@ impl AppController {
             }
             Action::SetDeviceVolume(id) => {
                 let val: f64 = unsafe { msg_send![sender, doubleValue] };
+                let tag: isize = unsafe { msg_send![sender, tag] };
+                if let Some(lbl) = self.slider_labels.get(&tag) {
+                    lbl.setStringValue(&NSString::from_str(&format!("{}%", (val * 100.0).round() as i32)));
+                }
                 if let Some(d) = self.audio_devices.iter_mut().find(|d| d.id == id) {
                     d.volume = val;
                 }
-                std::thread::spawn(move || {
-                    audio::set_device_volume(id, val);
-                });
+                audio::set_device_volume(id, val);
             }
             Action::ToggleAppMute(bid) => {
                 if let Some(app) = self.app_audio_items.iter_mut().find(|a| a.bundle_id == bid) {
@@ -1117,19 +1181,25 @@ impl AppController {
             }
             Action::SetAppVolume(bid) => {
                 let val: f64 = unsafe { msg_send![sender, doubleValue] };
+                let tag: isize = unsafe { msg_send![sender, tag] };
+                if let Some(lbl) = self.slider_labels.get(&tag) {
+                    lbl.setStringValue(&NSString::from_str(&format!("{}%", (val * 100.0).round() as i32)));
+                }
                 if let Some(app) = self.app_audio_items.iter_mut().find(|a| a.bundle_id == bid) {
                     app.volume = val;
                     let muted = app.is_muted;
                     let name = app.name.clone();
                     let ids = app.process_object_ids.clone();
                     audio::save_app_volume(&bid, val);
-                    let eng = Arc::clone(&self.audio_engine);
-                    let tx = self.bg_tx.clone();
-                    std::thread::spawn(move || {
-                        if let Err(e) = eng.apply(&bid, &name, &ids, val, muted) {
-                            let _ = tx.send(BgMessage::AppAudioError(e));
-                        }
-                    });
+                    if !self.audio_engine.try_update_active(&bid, val, muted) {
+                        let eng = Arc::clone(&self.audio_engine);
+                        let tx = self.bg_tx.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = eng.apply(&bid, &name, &ids, val, muted) {
+                                let _ = tx.send(BgMessage::AppAudioError(e));
+                            }
+                        });
+                    }
                 }
             }
             Action::SetClipFilter(f) => {
@@ -1309,7 +1379,11 @@ impl AppController {
 
         clear_subviews(&self.main_root);
         self.main_actions.clear();
+        self.slider_labels.clear();
+        self.main_clip_doc = None;
         self.main_clip_list_container = None;
+        self.main_clip_count_label = None;
+        self.toast_view = None;
         style_layer(&self.main_root, Some((pal.bg, 1.0)), 0.0, None);
 
         // 1. Header (0..72)
@@ -1343,34 +1417,7 @@ impl AppController {
         self.build_footer(&pal);
 
         // 5. Floating Toast Overlay
-        if let Some(ref msg) = self.toast_message {
-            let toast_w = (msg.len() as f64 * 6.5 + 36.0).clamp(130.0, PANEL_WIDTH - 40.0);
-            let pill = FlippedView::new(
-                self.mtm,
-                NSRect::new(
-                    NSPoint::new((PANEL_WIDTH - toast_w) * 0.5, 12.0),
-                    NSSize::new(toast_w, 30.0),
-                ),
-            );
-            style_layer(
-                &pill,
-                Some((pal.card, 0.98)),
-                15.0,
-                Some((pal.accent, 0.45, 1.0)),
-            );
-            let lbl = make_label(
-                self.mtm,
-                NSRect::new(NSPoint::new(10.0, 7.0), NSSize::new(toast_w - 20.0, 16.0)),
-                msg,
-                11.0,
-                true,
-                false,
-                ns_color(pal.ink, 1.0),
-                NSTextAlignment::Center,
-            );
-            pill.addSubview(&lbl);
-            self.main_root.addSubview(&pill);
-        }
+        self.render_toast_overlay();
     }
 
     fn build_header(&self, pal: &Palette) {
@@ -1896,7 +1943,7 @@ impl AppController {
                     sel!(onAction:),
                     sl_tag,
                 ));
-                card.addSubview(&make_label(
+                let pct_lbl = make_label(
                     doc.mtm(),
                     NSRect::new(NSPoint::new(w - 46.0, ry + 38.0), NSSize::new(34.0, 14.0)),
                     &format!("{}%", (d.volume * 100.0).round() as i32),
@@ -1905,7 +1952,9 @@ impl AppController {
                     true,
                     ns_color(pal.secondary, 1.0),
                     NSTextAlignment::Right,
-                ));
+                );
+                card.addSubview(&pct_lbl);
+                self.slider_labels.insert(sl_tag, pct_lbl);
             }
             doc.addSubview(&card);
             y += card_h + 16.0;
@@ -2017,7 +2066,7 @@ impl AppController {
                     sel!(onAction:),
                     sl_tag,
                 ));
-                card.addSubview(&make_label(
+                let pct_lbl = make_label(
                     doc.mtm(),
                     NSRect::new(NSPoint::new(w - 46.0, ry + 38.0), NSSize::new(34.0, 14.0)),
                     &format!("{}%", (a.volume * 100.0).round() as i32),
@@ -2026,7 +2075,9 @@ impl AppController {
                     true,
                     ns_color(pal.secondary, 1.0),
                     NSTextAlignment::Right,
-                ));
+                );
+                card.addSubview(&pct_lbl);
+                self.slider_labels.insert(sl_tag, pct_lbl);
             }
             doc.addSubview(&card);
             y += card_h + 12.0;
@@ -2036,10 +2087,12 @@ impl AppController {
 
     fn build_clipboard_tab(&mut self, doc: &FlippedView, w: f64, pal: &Palette) -> f64 {
         let mut y = self.build_clipboard_controls(doc, 4.0, w, pal, false);
+        self.main_clip_start_y = y;
         let list_container = FlippedView::new(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, 200.0)));
         let list_h = self.populate_clipboard_rows(&list_container, w, pal, false);
         list_container.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, list_h)));
         doc.addSubview(&list_container);
+        self.main_clip_doc = Some(doc.retain());
         self.main_clip_list_container = Some(list_container);
         y += list_h + 12.0;
         y
@@ -2206,7 +2259,7 @@ impl AppController {
             fx += fw + 6.0;
         }
         let filtered_len = self.filtered_clipboard_items().len();
-        parent.addSubview(&make_label(
+        let count_lbl = make_label(
             parent.mtm(),
             NSRect::new(NSPoint::new(w - 80.0, y + 5.0), NSSize::new(78.0, 14.0)),
             &format!("{filtered_len} items"),
@@ -2215,7 +2268,13 @@ impl AppController {
             true,
             ns_color(pal.secondary, 1.0),
             NSTextAlignment::Right,
-        ));
+        );
+        parent.addSubview(&count_lbl);
+        if is_standalone {
+            self.clip_count_label = Some(count_lbl);
+        } else {
+            self.main_clip_count_label = Some(count_lbl);
+        }
         y + 34.0
     }
 
@@ -2448,10 +2507,21 @@ impl AppController {
     fn rebuild_main_list_only(&mut self) {
         let pal = self.palette();
         let w = PANEL_WIDTH - 32.0;
+        let count = self.filtered_clipboard_items().len();
+        if let Some(ref lbl) = self.main_clip_count_label {
+            lbl.setStringValue(&NSString::from_str(&format!("{count} items")));
+        }
         if let Some(container) = self.main_clip_list_container.clone() {
             let new_h = self.populate_clipboard_rows(&container, w, &pal, false);
             let cur = container.frame();
             container.setFrame(NSRect::new(cur.origin, NSSize::new(w, new_h)));
+            if let Some(ref doc) = self.main_clip_doc {
+                let min_h = PANEL_HEIGHT - 120.0 - 44.0;
+                doc.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(w, (self.main_clip_start_y + new_h + 12.0).max(min_h)),
+                ));
+            }
         }
     }
 
@@ -2465,6 +2535,7 @@ impl AppController {
         clear_subviews(&self.clip_root);
         self.clip_actions.clear();
         self.clip_list_container = None;
+        self.clip_count_label = None;
         style_layer(&self.clip_root, Some((pal.bg, 1.0)), 0.0, None);
 
         // Header
@@ -2589,6 +2660,10 @@ impl AppController {
     fn rebuild_clip_list_only(&mut self) {
         let pal = self.palette();
         let w = 380.0 - 32.0;
+        let count = self.filtered_clipboard_items().len();
+        if let Some(ref lbl) = self.clip_count_label {
+            lbl.setStringValue(&NSString::from_str(&format!("{count} items")));
+        }
         if let Some(doc) = self.clip_list_container.clone() {
             let h = self.populate_clipboard_rows(&doc, w, &pal, true);
             doc.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));

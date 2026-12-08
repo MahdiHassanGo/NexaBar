@@ -449,10 +449,10 @@ impl SystemMonitor {
             let mut total: u64 = 0;
             for i in 0..(cpu_count as usize) {
                 let off = CPU_STATE_MAX * i;
-                let u = (current[off + CPU_STATE_USER] - self.prev_cpu[off + CPU_STATE_USER]).max(0) as u64;
-                let s = (current[off + CPU_STATE_SYSTEM] - self.prev_cpu[off + CPU_STATE_SYSTEM]).max(0) as u64;
-                let n = (current[off + CPU_STATE_NICE] - self.prev_cpu[off + CPU_STATE_NICE]).max(0) as u64;
-                let d = (current[off + CPU_STATE_IDLE] - self.prev_cpu[off + CPU_STATE_IDLE]).max(0) as u64;
+                let u = (current[off + CPU_STATE_USER] as u32).wrapping_sub(self.prev_cpu[off + CPU_STATE_USER] as u32) as u64;
+                let s = (current[off + CPU_STATE_SYSTEM] as u32).wrapping_sub(self.prev_cpu[off + CPU_STATE_SYSTEM] as u32) as u64;
+                let n = (current[off + CPU_STATE_NICE] as u32).wrapping_sub(self.prev_cpu[off + CPU_STATE_NICE] as u32) as u64;
+                let d = (current[off + CPU_STATE_IDLE] as u32).wrapping_sub(self.prev_cpu[off + CPU_STATE_IDLE] as u32) as u64;
                 active += u + s + n;
                 total += u + s + n + d;
             }

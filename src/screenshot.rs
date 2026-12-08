@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 extern "C" {
     fn CFPreferencesCopyAppValue(key: *const c_void, application_id: *const c_void) -> *const c_void;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -56,15 +58,18 @@ impl ScreenshotWatcher {
                 (&*app as *const NSString) as *const c_void,
             );
             if !val.is_null() {
-                let ns: Retained<NSString> =
-                    Retained::retain(val as *mut NSString).unwrap_or_else(|| NSString::new());
-                let raw = ns.to_string();
-                CFRelease(val);
-                if !raw.is_empty() {
-                    let expanded = expand_tilde(&raw);
-                    if expanded.is_dir() {
-                        dirs.push(expanded);
+                if CFGetTypeID(val) == CFStringGetTypeID() {
+                    if let Some(ns) = Retained::from_raw(val as *mut NSString) {
+                        let raw = ns.to_string();
+                        if !raw.is_empty() {
+                            let expanded = expand_tilde(&raw);
+                            if expanded.is_dir() {
+                                dirs.push(expanded);
+                            }
+                        }
                     }
+                } else {
+                    CFRelease(val);
                 }
             }
         }

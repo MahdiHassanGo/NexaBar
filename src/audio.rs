@@ -1,5 +1,5 @@
 use crate::prefs;
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::{class, msg_send, runtime::AnyObject};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
@@ -676,6 +676,10 @@ fn read_process_running_output(object_id: AudioObjectID) -> bool {
 }
 
 pub fn get_running_audio_apps(existing: &[AppAudioItem]) -> Vec<AppAudioItem> {
+    autoreleasepool(|_| get_running_audio_apps_inner(existing))
+}
+
+fn get_running_audio_apps_inner(existing: &[AppAudioItem]) -> Vec<AppAudioItem> {
     let existing_map: HashMap<&str, &AppAudioItem> =
         existing.iter().map(|i| (i.bundle_id.as_str(), i)).collect();
     let saved_volumes: HashMap<String, f64> = prefs::get_json_map("appVolumes");
@@ -960,6 +964,16 @@ impl TapSession {
         volume: f64,
         muted: bool,
     ) -> Result<Self, String> {
+        autoreleasepool(|_| Self::start_inner(app_name, process_object_ids, output_uid, volume, muted))
+    }
+
+    fn start_inner(
+        app_name: &str,
+        process_object_ids: Vec<AudioObjectID>,
+        output_uid: String,
+        volume: f64,
+        muted: bool,
+    ) -> Result<Self, String> {
         let mut sorted_ids = process_object_ids;
         sorted_ids.sort_unstable();
 
@@ -1190,6 +1204,20 @@ impl PerAppAudioEngine {
         Self {
             sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Fast lock-only update if an active tap already exists; returns true if handled immediately.
+    pub fn try_update_active(&self, key: &str, volume: f64, muted: bool) -> bool {
+        if volume >= 0.999 && !muted {
+            return false;
+        }
+        if let Ok(guard) = self.sessions.lock() {
+            if let Some(existing) = guard.get(key) {
+                existing.set(volume, muted);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn apply(
