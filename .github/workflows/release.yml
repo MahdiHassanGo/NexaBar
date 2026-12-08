@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v0.3.0)'
+        description: 'Release Tag (e.g. v5.0.0)'
         required: true
-        default: 'v0.3.0'
+        default: 'v5.0.0'
 
 permissions:
   contents: write
@@ -21,10 +21,19 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
       - name: Show Environment Info
         run: |
           sw_vers
-          swift --version
+          rustc --version
+          cargo --version
+
+      - name: Run Unit Tests
+        run: cargo test
 
       - name: Build NexaBar Universal DMG
         run: |

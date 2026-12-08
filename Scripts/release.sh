@@ -24,11 +24,11 @@ if [[ -f "Resources/Info.plist" ]]; then
 fi
 
 # Build local binary to verify compilation
-echo "🔨 Verifying local build..."
-swift build -c release
+echo "🔨 Verifying local Rust build..."
+cargo build --release
 
 # Git commit & tag
-git add Resources/Info.plist Sources/
+git add Resources/ Cargo.toml Cargo.lock build.rs src/
 if ! git diff --cached --quiet; then
   git commit -m "chore(release): bump version to $TAG"
 fi

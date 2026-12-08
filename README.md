@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="Sources/NexaBar/AppIcon.png" width="180" alt="NexaBar Logo" />
+  <img src="Resources/AppIcon.png" width="180" alt="NexaBar Logo" />
 </p>
 
 # NexaBar
 
 **Your Mac. One glance away.**
 
-NexaBar is a native macOS menu-bar utility combining real-time hardware monitoring, per-application audio mixing, clipboard history (text & images), and system shortcuts into a single sleek menu-bar application.
+NexaBar is a native macOS menu-bar utility written in **Rust** (AppKit via `objc2` + CoreAudio/IOKit/Carbon FFI), combining real-time hardware monitoring, per-application audio mixing, clipboard history (text & images), screenshot sync, and silent auto-updates in a single sleek menu-bar application.
 
 ---
 
@@ -48,13 +48,16 @@ For per-application volume sliders to function on macOS 14.2+, NexaBar requires 
 
 ## 📦 Building & Packaging
 
-NexaBar is built using Swift Package Manager.
+NexaBar is built with **Rust** (`cargo`) and native macOS frameworks.
 
 ### Local Development
 
 ```bash
+# Run unit tests
+cargo test
+
 # Run locally from Terminal
-swift run NexaBar
+cargo run --release
 ```
 
 ### Create Release DMG Installer
@@ -91,10 +94,11 @@ You can also use the included release script:
 
 ## 🛠 Tech Stack
 
-- **Language**: Swift 5.10 / macOS SDK 14+
-- **UI Framework**: Native AppKit + SwiftUI
-- **Audio Engine**: CoreAudio (Process Taps, Private Aggregate Devices, IOProcs)
-- **Persistence**: UserDefaults + Local PNG disk store in `~/.nexabar/clipboard_images/`
+- **Language**: Rust 2021 (macOS SDK 14+)
+- **UI Framework**: Native AppKit & CoreGraphics via `objc2` (`NSStatusBar`, `NSPopover`, `NSWindow`)
+- **Audio Engine**: CoreAudio FFI (`CATapDescription`, Process Taps, Private Aggregate Devices, IOProcs)
+- **System Telemetry**: Mach `host_processor_info` / `host_statistics64`, `statvfs`, `getifaddrs`, IOKit AppleSMC
+- **Persistence**: `NSUserDefaults` + Local PNG & JSON store in `~/.nexabar/`
 
 ---
 

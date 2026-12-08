@@ -4,41 +4,49 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-4.2.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-5.0.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-9}"
 APP_DIR="$ROOT/dist/NexaBar.app"
 
-printf "\n▸ Building NexaBar %s\n" "$VERSION"
-BUILD_ARGS=(-c release)
-if [[ "${UNIVERSAL_BUILD:-0}" == "1" ]]; then
-  BUILD_ARGS+=(--arch arm64 --arch x86_64)
+printf "\n▸ Building NexaBar %s (Rust)\n" "$VERSION"
+
+if [[ "${UNIVERSAL_BUILD:-0}" == "1" ]] && command -v rustup >/dev/null 2>&1; then
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null 2>&1 || true
+  cargo build --release --target aarch64-apple-darwin
+  cargo build --release --target x86_64-apple-darwin
+  mkdir -p "$ROOT/target/universal-release"
+  lipo -create \
+    "$ROOT/target/aarch64-apple-darwin/release/NexaBar" \
+    "$ROOT/target/x86_64-apple-darwin/release/NexaBar" \
+    -output "$ROOT/target/universal-release/NexaBar"
+  BIN_PATH="$ROOT/target/universal-release/NexaBar"
+else
+  cargo build --release
+  BIN_PATH="$ROOT/target/release/NexaBar"
 fi
-swift build "${BUILD_ARGS[@]}"
-BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$BIN_DIR/NexaBar" "$APP_DIR/Contents/MacOS/NexaBar"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/NexaBar"
 cp "$ROOT/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 
 if [[ -f "$ROOT/AppIcon.icns" ]]; then
   cp "$ROOT/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
-if [[ -f "$ROOT/Sources/NexaBar/AppIcon.png" ]]; then
-  cp "$ROOT/Sources/NexaBar/AppIcon.png" "$APP_DIR/Contents/Resources/AppIcon.png"
+if [[ -f "$ROOT/Resources/AppIcon.png" ]]; then
+  cp "$ROOT/Resources/AppIcon.png" "$APP_DIR/Contents/Resources/AppIcon.png"
+fi
+if [[ -f "$ROOT/Resources/nexabarlogo.png" ]]; then
+  cp "$ROOT/Resources/nexabarlogo.png" "$APP_DIR/Contents/Resources/nexabarlogo.png"
 fi
 
-# Preserve SwiftPM resources used by Bundle.module on other Macs.
-if [[ -d "$BIN_DIR/NexaBar_NexaBar.bundle" ]]; then
-  cp -R "$BIN_DIR/NexaBar_NexaBar.bundle" "$APP_DIR/Contents/Resources/"
-fi
-if [[ ! -f "$APP_DIR/Contents/Resources/AppIcon.icns" && -f "$ROOT/Sources/NexaBar/AppIcon.png" ]]; then
+if [[ ! -f "$APP_DIR/Contents/Resources/AppIcon.icns" && -f "$ROOT/Resources/AppIcon.png" ]]; then
   ICONSET="$ROOT/dist/NexaBar.iconset"
   mkdir -p "$ICONSET"
   for SIZE in 16 32 128 256 512; do
-    sips -z "$SIZE" "$SIZE" "$ROOT/Sources/NexaBar/AppIcon.png" --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
+    sips -z "$SIZE" "$SIZE" "$ROOT/Resources/AppIcon.png" --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
     RETINA=$((SIZE * 2))
-    sips -z "$RETINA" "$RETINA" "$ROOT/Sources/NexaBar/AppIcon.png" --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
+    sips -z "$RETINA" "$RETINA" "$ROOT/Resources/AppIcon.png" --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
   done
   iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
   rm -rf "$ICONSET"

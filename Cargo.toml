@@ -1,0 +1,84 @@
+[package]
+name = "nexabar"
+version = "5.0.0"
+edition = "2021"
+description = "Native macOS menu bar utility for system stats, per-app audio, clipboard history, and screenshot sync — rewritten in Rust."
+
+[[bin]]
+name = "NexaBar"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.11", features = ["v4"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSTimer",
+    "NSURL",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSBezierPath",
+    "NSButton",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageCell",
+    "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSPopover",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSScrollView",
+    "NSSegmentedControl",
+    "NSSlider",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStringDrawing",
+    "NSSwitch",
+    "NSText",
+    "NSTextAttachment",
+    "NSTextField",
+    "NSTextView",
+    "NSView",
+    "NSViewController",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+    "NSAlert",
+] }
+objc2-core-graphics = { version = "0.3", features = ["CGContext", "CGColor"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
