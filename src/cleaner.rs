@@ -1,7 +1,10 @@
 use objc2_app_kit::NSWorkspace;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug)]
 pub struct CleanCandidate {
@@ -16,11 +19,76 @@ pub struct CleanCategory {
     pub title: &'static str,
     pub subtitle: &'static str,
     pub default_enabled: bool,
+    pub requires_admin: bool,
     pub bytes: u64,
     pub item_count: usize,
     pub skipped_note: Option<String>,
     pub candidates: Vec<CleanCandidate>,
 }
+
+const SYSTEM_CLEAN_SCRIPT: &str = r#"#!/bin/bash
+set -u
+FREED=0
+REMOVED=0
+
+add_file_size() {
+    local f="$1"
+    local sz
+    sz=$(stat -f%z "$f" 2>/dev/null || echo 0)
+    [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+    FREED=$((FREED + sz))
+}
+
+clean_old_files() {
+    local dir="$1"
+    local maxdepth="$2"
+    local age_days="$3"
+    shift 3
+    [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+    while IFS= read -r -d '' f; do
+        [ -L "$f" ] && continue
+        add_file_size "$f"
+        if rm -f "$f" 2>/dev/null; then
+            REMOVED=$((REMOVED + 1))
+        fi
+    done < <(find "$dir" -maxdepth "$maxdepth" -type f -mtime +"$age_days" "$@" -print0 2>/dev/null || true)
+}
+
+# Mole clean_deep_system targets (never touches /Library/Updates, /macOS Install Data, or active .PLSQL)
+clean_old_files "/Library/Caches" 5 7 \( -name "*.cache" -o -name "*.tmp" -o -name "*.log" \)
+clean_old_files "/Library/Logs/DiagnosticReports" 1 7
+clean_old_files "/private/var/log" 3 7 -name "*.log"
+clean_old_files "/Library/Logs/Adobe" 4 7
+clean_old_files "/Library/Logs/CreativeCloud" 4 7
+clean_old_files "/private/var/db/DiagnosticPipeline" 3 7
+clean_old_files "/private/var/db/powerlog" 3 7 ! -name "*.PLSQL*"
+clean_old_files "/private/var/db/reportmemoryexception/MemoryLimitViolations" 2 30
+
+if [ -f "/Library/Logs/adobegc.log" ] && [ ! -L "/Library/Logs/adobegc.log" ]; then
+    if find "/Library/Logs/adobegc.log" -mtime +7 -print -quit 2>/dev/null | grep -q .; then
+        add_file_size "/Library/Logs/adobegc.log"
+        rm -f "/Library/Logs/adobegc.log" 2>/dev/null && REMOVED=$((REMOVED + 1))
+    fi
+fi
+
+if [ -e "/Library/Caches/com.apple.iconservices.store" ] && [ ! -L "/Library/Caches/com.apple.iconservices.store" ]; then
+    kb=$(du -sk "/Library/Caches/com.apple.iconservices.store" 2>/dev/null | awk '{print $1}')
+    [[ "${kb:-0}" =~ ^[0-9]+$ ]] && FREED=$((FREED + kb * 1024))
+    rm -rf "/Library/Caches/com.apple.iconservices.store" 2>/dev/null && REMOVED=$((REMOVED + 1))
+fi
+
+# Stale Metal/GPU shader caches (>1 day untouched) under /private/var/folders/*/*/C/
+for gpu_dir in /private/var/folders/*/*/C/*/com.apple.metal /private/var/folders/*/*/C/*/com.apple.metalfe /private/var/folders/*/*/C/*/com.apple.gpuarchiver; do
+    [ -d "$gpu_dir" ] && [ ! -L "$gpu_dir" ] || continue
+    recent=$(find "$gpu_dir" -type f -mtime -1 -print -quit 2>/dev/null || true)
+    [ -z "$recent" ] || continue
+    kb=$(du -sk "$gpu_dir" 2>/dev/null | awk '{print $1}')
+    [[ "${kb:-0}" =~ ^[0-9]+$ ]] && FREED=$((FREED + kb * 1024))
+    rm -rf "$gpu_dir" 2>/dev/null && REMOVED=$((REMOVED + 1))
+done
+
+echo "FREED:${FREED} REMOVED:${REMOVED}"
+"#;
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
@@ -216,6 +284,76 @@ fn is_browser_running(running: &HashSet<String>, needles: &[&str]) -> bool {
     running.iter().any(|r| needles.iter().any(|n| r.contains(n)))
 }
 
+fn scan_old_files_preview(
+    dir: &Path,
+    maxdepth: usize,
+    age_days: u64,
+    exts: Option<&[&str]>,
+) -> (u64, usize) {
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(age_days * 86_400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth + 1 < maxdepth {
+                    stack.push((p, depth + 1));
+                }
+            } else if meta.is_file() {
+                if let Some(allowed) = exts {
+                    let matches_ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| allowed.iter().any(|a| e.eq_ignore_ascii_case(a)))
+                        .unwrap_or(false);
+                    if !matches_ext {
+                        continue;
+                    }
+                }
+                if meta.modified().map(|m| m < cutoff).unwrap_or(false) {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    count += 1;
+                }
+            }
+        }
+    }
+    (total_bytes, count)
+}
+
+fn scan_system_preview() -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut items = 0usize;
+    for (dir, depth, age, exts) in [
+        ("/Library/Caches", 5usize, 7u64, Some(&["cache", "tmp", "log"][..])),
+        ("/Library/Logs/DiagnosticReports", 1, 7, None),
+        ("/Library/Logs/Adobe", 4, 7, None),
+        ("/Library/Logs/CreativeCloud", 4, 7, None),
+        ("/private/var/log", 3, 7, Some(&["log"][..])),
+    ] {
+        let (b, c) = scan_old_files_preview(Path::new(dir), depth, age, exts);
+        bytes = bytes.saturating_add(b);
+        items += c;
+    }
+    let (icon_b, icon_c) = measure_no_follow(Path::new("/Library/Caches/com.apple.iconservices.store"), 0);
+    bytes = bytes.saturating_add(icon_b);
+    items += icon_c;
+    (bytes, items)
+}
+
 pub fn scan_all() -> Vec<CleanCategory> {
     let Some(home) = home_dir() else {
         return Vec::new();
@@ -351,12 +489,15 @@ pub fn scan_all() -> Vec<CleanCategory> {
     let trash_items = collect_children(&home.join(".Trash"), &mut trash_cands);
     let trash_bytes: u64 = trash_cands.iter().map(|c| c.bytes).sum();
 
+    let (sys_bytes, sys_items) = scan_system_preview();
+
     vec![
         CleanCategory {
             id: "user_caches",
             title: "User Caches & Logs",
             subtitle: "~/Library/Caches & ~/Library/Logs (safe items)",
             default_enabled: true,
+            requires_admin: false,
             bytes: user_bytes,
             item_count: user_items,
             skipped_note: None,
@@ -367,6 +508,7 @@ pub fn scan_all() -> Vec<CleanCategory> {
             title: "Browser Caches",
             subtitle: "Safari, Chrome, Brave, Arc, Edge, Firefox caches",
             default_enabled: true,
+            requires_admin: false,
             bytes: browser_bytes,
             item_count: browser_items,
             skipped_note: browser_skip_note,
@@ -377,6 +519,7 @@ pub fn scan_all() -> Vec<CleanCategory> {
             title: "Developer Caches",
             subtitle: "Xcode, Cargo, npm, Yarn, pnpm, pip/uv, Homebrew",
             default_enabled: true,
+            requires_admin: false,
             bytes: dev_bytes,
             item_count: dev_items,
             skipped_note: None,
@@ -387,22 +530,82 @@ pub fn scan_all() -> Vec<CleanCategory> {
             title: "App Logs & Firmware",
             subtitle: "Crash reports, app logs & old iOS firmware files",
             default_enabled: true,
+            requires_admin: false,
             bytes: app_bytes,
             item_count: app_items,
             skipped_note: None,
             candidates: app_cands,
         },
         CleanCategory {
+            id: "system_sudo",
+            title: "System Caches & Logs",
+            subtitle: "/Library/Caches, /private/var/log, Metal caches (Touch ID)",
+            default_enabled: true,
+            requires_admin: true,
+            bytes: sys_bytes,
+            item_count: sys_items,
+            skipped_note: None,
+            candidates: Vec::new(),
+        },
+        CleanCategory {
             id: "trash",
             title: "Trash",
             subtitle: "~/.Trash (unchecked by default for safety)",
             default_enabled: false,
+            requires_admin: false,
             bytes: trash_bytes,
             item_count: trash_items,
             skipped_note: None,
             candidates: trash_cands,
         },
     ]
+}
+
+fn run_system_clean_with_admin() -> Result<(u64, usize), String> {
+    let script_path = std::env::temp_dir().join(format!("nexabar_sys_clean_{}.sh", std::process::id()));
+    fs::write(&script_path, SYSTEM_CLEAN_SCRIPT)
+        .map_err(|e| format!("Failed creating admin script: {e}"))?;
+    let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+
+    let path_str = script_path.to_string_lossy().replace('\'', "'\\''");
+    let applescript = format!(
+        "do shell script \"/bin/bash '{}'\" with administrator privileges",
+        path_str
+    );
+
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", &applescript])
+        .output();
+    let _ = fs::remove_file(&script_path);
+
+    let out = out.map_err(|e| format!("Admin prompt failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-128") || err.to_lowercase().contains("cancel") {
+            return Err("Admin cleanup cancelled".to_string());
+        }
+        return Err("Admin cleanup failed".to_string());
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut freed = 0u64;
+    let mut removed = 0usize;
+    for tok in stdout.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("FREED:") {
+            freed = v.parse().unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("REMOVED:") {
+            removed = v.parse().unwrap_or(0);
+        }
+    }
+    Ok((freed, removed))
+}
+
+#[derive(Clone, Debug)]
+pub struct CleanOutcome {
+    pub freed_bytes: u64,
+    pub removed_count: usize,
+    pub failed_count: usize,
+    pub admin_note: Option<String>,
 }
 
 fn remove_candidate_safe(path: &Path, home: &Path) -> Result<u64, ()> {
@@ -425,17 +628,27 @@ fn remove_candidate_safe(path: &Path, home: &Path) -> Result<u64, ()> {
 pub fn clean_selected(
     categories: &[CleanCategory],
     selected: &HashMap<String, bool>,
-) -> (u64, usize, usize) {
+) -> CleanOutcome {
     let Some(home) = home_dir() else {
-        return (0, 0, 0);
+        return CleanOutcome {
+            freed_bytes: 0,
+            removed_count: 0,
+            failed_count: 0,
+            admin_note: None,
+        };
     };
     let mut freed_bytes = 0u64;
     let mut removed = 0usize;
     let mut failed = 0usize;
+    let mut run_admin = false;
 
     for cat in categories {
         let on = selected.get(cat.id).copied().unwrap_or(cat.default_enabled);
         if !on {
+            continue;
+        }
+        if cat.requires_admin {
+            run_admin = true;
             continue;
         }
         for cand in &cat.candidates {
@@ -450,7 +663,26 @@ pub fn clean_selected(
             }
         }
     }
-    (freed_bytes, removed, failed)
+
+    let mut admin_note = None;
+    if run_admin {
+        match run_system_clean_with_admin() {
+            Ok((sys_freed, sys_removed)) => {
+                freed_bytes = freed_bytes.saturating_add(sys_freed);
+                removed += sys_removed;
+            }
+            Err(note) => {
+                admin_note = Some(note);
+            }
+        }
+    }
+
+    CleanOutcome {
+        freed_bytes,
+        removed_count: removed,
+        failed_count: failed,
+        admin_note,
+    }
 }
 
 #[cfg(test)]
@@ -502,5 +734,23 @@ mod tests {
         assert!(outside_dir.join("keep.txt").exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn system_clean_script_passes_bash_syntax_and_safety_checks() {
+        let script_path = std::env::temp_dir().join(format!("nexabar_syntax_{}.sh", std::process::id()));
+        fs::write(&script_path, SYSTEM_CLEAN_SCRIPT).unwrap();
+        let status = Command::new("/bin/bash")
+            .args(["-n", &script_path.to_string_lossy()])
+            .status()
+            .unwrap();
+        let _ = fs::remove_file(&script_path);
+        assert!(status.success());
+        assert!(SYSTEM_CLEAN_SCRIPT.contains("! -name \"*.PLSQL*\""));
+        assert!(!SYSTEM_CLEAN_SCRIPT.contains("rm -rf \"/Library/Caches\""));
+        assert!(!SYSTEM_CLEAN_SCRIPT
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .any(|l| l.contains("/Library/Updates") || l.contains("/macOS Install Data")));
     }
 }

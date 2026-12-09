@@ -1,7 +1,7 @@
 use crate::audio::{
     self, AppAudioItem, AudioDeviceItem, AudioObjectID, PerAppAudioEngine,
 };
-use crate::cleaner::{self, CleanCategory};
+use crate::cleaner::{self, CleanCategory, CleanOutcome};
 use crate::clipboard::{ClipboardItem, ClipboardManager, ClipboardType};
 use crate::fmt;
 use crate::hotkey::{
@@ -97,7 +97,7 @@ enum BgMessage {
     AppAudioError(String),
     FetchedWhatsNew(String, String),
     CleanScanned(Vec<CleanCategory>),
-    CleanCompleted(u64, usize, usize),
+    CleanCompleted(CleanOutcome),
 }
 
 thread_local! {
@@ -300,7 +300,7 @@ pub struct AppController {
     clean_scanning: bool,
     clean_running: bool,
     clean_scanned: bool,
-    clean_last_result: Option<(u64, usize, usize)>,
+    clean_last_result: Option<CleanOutcome>,
 
     bg_tx: mpsc::Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
@@ -680,17 +680,20 @@ impl AppController {
                         self.rebuild_main_ui();
                     }
                 }
-                BgMessage::CleanCompleted(freed, removed, failed) => {
+                BgMessage::CleanCompleted(outcome) => {
                     self.clean_running = false;
-                    self.clean_last_result = Some((freed, removed, failed));
+                    let freed_str = fmt::format_bytes(outcome.freed_bytes);
+                    let mut parts = vec![format!("Cleaned {freed_str} ({} items)", outcome.removed_count)];
+                    if outcome.failed_count > 0 {
+                        parts.push(format!("{} skipped", outcome.failed_count));
+                    }
+                    if let Some(ref note) = outcome.admin_note {
+                        parts.push(note.clone());
+                    }
+                    self.clean_last_result = Some(outcome);
                     self.refresh_monitor();
                     self.start_clean_scan();
-                    let msg = if failed > 0 {
-                        format!("Cleaned {} ({removed} items, {failed} skipped)", fmt::format_bytes(freed))
-                    } else {
-                        format!("Cleaned {} ({removed} items)", fmt::format_bytes(freed))
-                    };
-                    self.show_toast(&msg);
+                    self.show_toast(&parts.join(" · "));
                 }
             }
         }
@@ -724,8 +727,8 @@ impl AppController {
         let sel = self.clean_selected.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let (freed, removed, failed) = cleaner::clean_selected(&cats, &sel);
-            let _ = tx.send(BgMessage::CleanCompleted(freed, removed, failed));
+            let outcome = cleaner::clean_selected(&cats, &sel);
+            let _ = tx.send(BgMessage::CleanCompleted(outcome));
         });
     }
 
@@ -2819,12 +2822,15 @@ impl AppController {
         ));
 
         let mut btn_y = 54.0;
-        if let Some((freed, removed, failed)) = self.clean_last_result {
-            let status_line = if failed > 0 {
-                format!("Last clean: freed {} ({removed} removed, {failed} skipped)", fmt::format_bytes(freed))
-            } else {
-                format!("Last clean: freed {} ({removed} items removed)", fmt::format_bytes(freed))
-            };
+        if let Some(ref res) = self.clean_last_result {
+            let mut status_line = format!(
+                "Last clean: freed {} ({} removed)",
+                fmt::format_bytes(res.freed_bytes),
+                res.removed_count
+            );
+            if let Some(ref note) = res.admin_note {
+                status_line = format!("{status_line} · {note}");
+            }
             hero.addSubview(&make_label(
                 doc.mtm(),
                 NSRect::new(NSPoint::new(16.0, 50.0), NSSize::new(w - 32.0, 14.0)),
@@ -2851,20 +2857,33 @@ impl AppController {
         );
         hero.addSubview(&rescan_btn);
 
+        let admin_checked = self.clean_categories.iter().any(|c| {
+            c.requires_admin
+                && self
+                    .clean_selected
+                    .get(c.id)
+                    .copied()
+                    .unwrap_or(c.default_enabled)
+        });
+        let can_clean =
+            (selected_bytes > 0 || admin_checked) && !self.clean_running && !self.clean_scanning;
         let clean_label = if self.clean_running {
             "Cleaning...".to_string()
+        } else if selected_bytes > 0 && admin_checked {
+            format!("Clean {} + System", fmt::format_bytes(selected_bytes))
         } else if selected_bytes > 0 {
             format!("Clean {}", fmt::format_bytes(selected_bytes))
+        } else if admin_checked {
+            "Clean System (Touch ID)".to_string()
         } else {
             "Nothing to clean".to_string()
         };
         let clean_tag = self.push_main_action(Action::RunClean);
-        let prominent = selected_bytes > 0 && !self.clean_running && !self.clean_scanning;
         let clean_btn = make_pill_button(
             doc.mtm(),
             NSRect::new(NSPoint::new(110.0, btn_y), NSSize::new(w - 126.0, 24.0)),
             &clean_label,
-            prominent,
+            can_clean,
             pal,
             &self.target,
             sel!(onAction:),
@@ -2919,6 +2938,8 @@ impl AppController {
                 ));
                 let size_text = if cat.bytes > 0 {
                     fmt::format_bytes(cat.bytes)
+                } else if cat.requires_admin {
+                    "Touch ID".to_string()
                 } else {
                     "Clean".to_string()
                 };
@@ -2929,7 +2950,14 @@ impl AppController {
                     10.5,
                     true,
                     true,
-                    ns_color(if cat.bytes > 0 && checked { pal.accent } else { pal.secondary }, 1.0),
+                    ns_color(
+                        if (cat.bytes > 0 || cat.requires_admin) && checked {
+                            pal.accent
+                        } else {
+                            pal.secondary
+                        },
+                        1.0,
+                    ),
                     NSTextAlignment::Right,
                 ));
                 let sw_tag = self.push_main_action(Action::ToggleCleanCategory(cat.id.to_string()));
