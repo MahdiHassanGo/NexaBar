@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod cleaner;
 mod clipboard;
 mod fmt;
 mod hotkey;

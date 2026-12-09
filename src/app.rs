@@ -1,6 +1,7 @@
 use crate::audio::{
     self, AppAudioItem, AudioDeviceItem, AudioObjectID, PerAppAudioEngine,
 };
+use crate::cleaner::{self, CleanCategory};
 use crate::clipboard::{ClipboardItem, ClipboardManager, ClipboardType};
 use crate::fmt;
 use crate::hotkey::{
@@ -44,6 +45,7 @@ pub enum Tab {
     Overview,
     Sound,
     Clipboard,
+    Clean,
     Settings,
 }
 
@@ -81,6 +83,9 @@ pub enum Action {
     CheckForUpdates,
     ShowUpdateWindow,
     CloseClipboardPopover,
+    ScanClean,
+    RunClean,
+    ToggleCleanCategory(String),
 }
 
 enum BgMessage {
@@ -91,6 +96,8 @@ enum BgMessage {
     UpdateInstallResult(Result<bool, String>),
     AppAudioError(String),
     FetchedWhatsNew(String, String),
+    CleanScanned(Vec<CleanCategory>),
+    CleanCompleted(u64, usize, usize),
 }
 
 thread_local! {
@@ -288,6 +295,13 @@ pub struct AppController {
     update_status: UpdateStatus,
     available_release: Option<UpdateInfo>,
 
+    clean_categories: Vec<CleanCategory>,
+    clean_selected: HashMap<String, bool>,
+    clean_scanning: bool,
+    clean_running: bool,
+    clean_scanned: bool,
+    clean_last_result: Option<(u64, usize, usize)>,
+
     bg_tx: mpsc::Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
 
@@ -361,6 +375,12 @@ impl AppController {
             toast_until: None,
             update_status: UpdateStatus::Idle,
             available_release: None,
+            clean_categories: Vec::new(),
+            clean_selected: HashMap::new(),
+            clean_scanning: false,
+            clean_running: false,
+            clean_scanned: false,
+            clean_last_result: None,
             bg_tx,
             bg_rx,
             timers: Vec::new(),
@@ -647,8 +667,66 @@ impl AppController {
                     }
                     self.show_whats_new_window(&ver, &body);
                 }
+                BgMessage::CleanScanned(cats) => {
+                    self.clean_scanning = false;
+                    self.clean_scanned = true;
+                    for c in &cats {
+                        self.clean_selected
+                            .entry(c.id.to_string())
+                            .or_insert(c.default_enabled);
+                    }
+                    self.clean_categories = cats;
+                    if self.popover.isShown() && self.selected_tab == Tab::Clean {
+                        self.rebuild_main_ui();
+                    }
+                }
+                BgMessage::CleanCompleted(freed, removed, failed) => {
+                    self.clean_running = false;
+                    self.clean_last_result = Some((freed, removed, failed));
+                    self.refresh_monitor();
+                    self.start_clean_scan();
+                    let msg = if failed > 0 {
+                        format!("Cleaned {} ({removed} items, {failed} skipped)", fmt::format_bytes(freed))
+                    } else {
+                        format!("Cleaned {} ({removed} items)", fmt::format_bytes(freed))
+                    };
+                    self.show_toast(&msg);
+                }
             }
         }
+    }
+
+    fn start_clean_scan(&mut self) {
+        if self.clean_scanning || self.clean_running {
+            return;
+        }
+        self.clean_scanning = true;
+        if self.popover.isShown() && self.selected_tab == Tab::Clean {
+            self.rebuild_main_ui();
+        }
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let cats = cleaner::scan_all();
+            let _ = tx.send(BgMessage::CleanScanned(cats));
+        });
+    }
+
+    fn start_clean_run(&mut self) {
+        if self.clean_running || self.clean_scanning || self.clean_categories.is_empty() {
+            return;
+        }
+        self.clean_running = true;
+        self.clean_last_result = None;
+        if self.popover.isShown() && self.selected_tab == Tab::Clean {
+            self.rebuild_main_ui();
+        }
+        let cats = self.clean_categories.clone();
+        let sel = self.clean_selected.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let (freed, removed, failed) = cleaner::clean_selected(&cats, &sel);
+            let _ = tx.send(BgMessage::CleanCompleted(freed, removed, failed));
+        });
     }
 
     fn refresh_monitor(&self) {
@@ -1129,7 +1207,11 @@ impl AppController {
         match act {
             Action::SelectTab(tab) => {
                 self.selected_tab = tab;
-                self.rebuild_main_ui();
+                if tab == Tab::Clean && !self.clean_scanned && !self.clean_scanning {
+                    self.start_clean_scan();
+                } else {
+                    self.rebuild_main_ui();
+                }
             }
             Action::CaptureSelection => self.capture_selection(),
             Action::ToggleClipboardPopover => self.toggle_clipboard_popover(),
@@ -1329,6 +1411,13 @@ impl AppController {
                     unsafe { self.clipboard_popover.performClose(None) };
                 }
             }
+            Action::ScanClean => self.start_clean_scan(),
+            Action::RunClean => self.start_clean_run(),
+            Action::ToggleCleanCategory(id) => {
+                let sw: &NSSwitch = unsafe { &*(sender as *const AnyObject as *const NSSwitch) };
+                self.clean_selected.insert(id, sw.state() == 1);
+                self.rebuild_main_ui();
+            }
         }
     }
 
@@ -1406,6 +1495,7 @@ impl AppController {
             Tab::Overview => self.build_overview(&doc, doc_w, &pal),
             Tab::Sound => self.build_sound(&doc, doc_w, &pal),
             Tab::Clipboard => self.build_clipboard_tab(&doc, doc_w, &pal),
+            Tab::Clean => self.build_clean(&doc, doc_w, &pal),
             Tab::Settings => self.build_settings(&doc, doc_w, &pal),
         };
         doc.setFrame(NSRect::new(
@@ -1502,10 +1592,11 @@ impl AppController {
         let tabs = [
             (Tab::Overview, "Overview", "square.grid.2x2"),
             (Tab::Sound, "Sound", "speaker.wave.2"),
-            (Tab::Clipboard, "Clipboard", "doc.on.clipboard"),
+            (Tab::Clipboard, "Clips", "doc.on.clipboard"),
+            (Tab::Clean, "Clean", "leaf"),
             (Tab::Settings, "Settings", "slider.horizontal.3"),
         ];
-        let btn_w = (track_w - 8.0) / 4.0;
+        let btn_w = (track_w - 8.0) / 5.0;
         for (i, (tab, label, sym)) in tabs.iter().enumerate() {
             let active = self.selected_tab == *tab;
             let x = 4.0 + i as f64 * btn_w;
@@ -1523,10 +1614,10 @@ impl AppController {
             }
 
             let fg = if active { pal.accent } else { pal.secondary };
-            if let Some(icon) = sf_symbol(sym, 10.5, active) {
+            if let Some(icon) = sf_symbol(sym, 10.0, active) {
                 let iv = make_image_view(
                     self.mtm,
-                    NSRect::new(NSPoint::new(10.0, 8.0), NSSize::new(12.0, 12.0)),
+                    NSRect::new(NSPoint::new(7.0, 8.5), NSSize::new(11.0, 11.0)),
                     &icon,
                     Some(ns_color(fg, 1.0)),
                 );
@@ -1534,9 +1625,9 @@ impl AppController {
             }
             let lbl = make_label(
                 self.mtm,
-                NSRect::new(NSPoint::new(24.0, 7.0), NSSize::new(btn_w - 28.0, 14.0)),
+                NSRect::new(NSPoint::new(20.0, 7.0), NSSize::new(btn_w - 22.0, 14.0)),
                 label,
-                10.5,
+                10.0,
                 active,
                 false,
                 ns_color(fg, 1.0),
@@ -2674,6 +2765,194 @@ impl AppController {
             let h = self.populate_clipboard_rows(&doc, w, &pal, true);
             doc.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));
         }
+    }
+
+    fn build_clean(&mut self, doc: &FlippedView, w: f64, pal: &Palette) -> f64 {
+        let mut y = 4.0;
+        let selected_bytes: u64 = self
+            .clean_categories
+            .iter()
+            .filter(|c| self.clean_selected.get(c.id).copied().unwrap_or(c.default_enabled))
+            .map(|c| c.bytes)
+            .sum();
+        let detail = if self.clean_running {
+            "Cleaning...".to_string()
+        } else if self.clean_scanning {
+            "Scanning...".to_string()
+        } else if self.clean_scanned {
+            format!("{} ready", fmt::format_bytes(selected_bytes))
+        } else {
+            String::new()
+        };
+        doc.addSubview(&make_section_heading(doc.mtm(), y, w, "Storage cleaner", &detail, pal));
+        y += 24.0;
+
+        // Summary & Actions Card
+        let summary_h = if self.clean_last_result.is_some() { 98.0 } else { 82.0 };
+        let hero = make_card(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, summary_h)), pal, 16.0);
+        let headline = if self.clean_running {
+            "Cleaning selected caches...".to_string()
+        } else if self.clean_scanning {
+            "Scanning caches and logs...".to_string()
+        } else {
+            format!("{} reclaimable", fmt::format_bytes(selected_bytes))
+        };
+        hero.addSubview(&make_label(
+            doc.mtm(),
+            NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(w - 32.0, 18.0)),
+            &headline,
+            13.5,
+            true,
+            true,
+            ns_color(pal.ink, 1.0),
+            NSTextAlignment::Left,
+        ));
+        hero.addSubview(&make_label(
+            doc.mtm(),
+            NSRect::new(NSPoint::new(16.0, 35.0), NSSize::new(w - 32.0, 14.0)),
+            "Protected: credentials, extensions, AI data & running apps",
+            10.0,
+            false,
+            false,
+            ns_color(pal.secondary, 1.0),
+            NSTextAlignment::Left,
+        ));
+
+        let mut btn_y = 54.0;
+        if let Some((freed, removed, failed)) = self.clean_last_result {
+            let status_line = if failed > 0 {
+                format!("Last clean: freed {} ({removed} removed, {failed} skipped)", fmt::format_bytes(freed))
+            } else {
+                format!("Last clean: freed {} ({removed} items removed)", fmt::format_bytes(freed))
+            };
+            hero.addSubview(&make_label(
+                doc.mtm(),
+                NSRect::new(NSPoint::new(16.0, 50.0), NSSize::new(w - 32.0, 14.0)),
+                &status_line,
+                10.0,
+                true,
+                false,
+                ns_color(pal.accent, 1.0),
+                NSTextAlignment::Left,
+            ));
+            btn_y = 67.0;
+        }
+
+        let scan_tag = self.push_main_action(Action::ScanClean);
+        let rescan_btn = make_pill_button(
+            doc.mtm(),
+            NSRect::new(NSPoint::new(16.0, btn_y), NSSize::new(86.0, 24.0)),
+            if self.clean_scanning { "Scanning" } else { "Rescan" },
+            false,
+            pal,
+            &self.target,
+            sel!(onAction:),
+            scan_tag,
+        );
+        hero.addSubview(&rescan_btn);
+
+        let clean_label = if self.clean_running {
+            "Cleaning...".to_string()
+        } else if selected_bytes > 0 {
+            format!("Clean {}", fmt::format_bytes(selected_bytes))
+        } else {
+            "Nothing to clean".to_string()
+        };
+        let clean_tag = self.push_main_action(Action::RunClean);
+        let prominent = selected_bytes > 0 && !self.clean_running && !self.clean_scanning;
+        let clean_btn = make_pill_button(
+            doc.mtm(),
+            NSRect::new(NSPoint::new(110.0, btn_y), NSSize::new(w - 126.0, 24.0)),
+            &clean_label,
+            prominent,
+            pal,
+            &self.target,
+            sel!(onAction:),
+            clean_tag,
+        );
+        hero.addSubview(&clean_btn);
+        doc.addSubview(&hero);
+        y += summary_h + 12.0;
+
+        // Category Rows Card
+        if !self.clean_categories.is_empty() {
+            let row_h = 54.0;
+            let cats = self.clean_categories.clone();
+            let card_h = cats.len() as f64 * row_h + 8.0;
+            let list_card = make_card(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, card_h)), pal, 16.0);
+            for (idx, cat) in cats.iter().enumerate() {
+                let ry = 4.0 + idx as f64 * row_h;
+                let checked = self
+                    .clean_selected
+                    .get(cat.id)
+                    .copied()
+                    .unwrap_or(cat.default_enabled);
+
+                list_card.addSubview(&make_label(
+                    doc.mtm(),
+                    NSRect::new(NSPoint::new(14.0, ry + 8.0), NSSize::new(190.0, 16.0)),
+                    cat.title,
+                    11.5,
+                    true,
+                    false,
+                    ns_color(pal.ink, 1.0),
+                    NSTextAlignment::Left,
+                ));
+                let sub_owned;
+                let sub = if let Some(ref note) = cat.skipped_note {
+                    note.as_str()
+                } else if cat.item_count > 0 {
+                    sub_owned = format!("{} items · {}", cat.item_count, cat.subtitle);
+                    sub_owned.as_str()
+                } else {
+                    cat.subtitle
+                };
+                list_card.addSubview(&make_label(
+                    doc.mtm(),
+                    NSRect::new(NSPoint::new(14.0, ry + 26.0), NSSize::new(w - 110.0, 14.0)),
+                    sub,
+                    9.5,
+                    false,
+                    false,
+                    ns_color(pal.secondary, 1.0),
+                    NSTextAlignment::Left,
+                ));
+                let size_text = if cat.bytes > 0 {
+                    fmt::format_bytes(cat.bytes)
+                } else {
+                    "Clean".to_string()
+                };
+                list_card.addSubview(&make_label(
+                    doc.mtm(),
+                    NSRect::new(NSPoint::new(w - 134.0, ry + 11.0), NSSize::new(72.0, 14.0)),
+                    &size_text,
+                    10.5,
+                    true,
+                    true,
+                    ns_color(if cat.bytes > 0 && checked { pal.accent } else { pal.secondary }, 1.0),
+                    NSTextAlignment::Right,
+                ));
+                let sw_tag = self.push_main_action(Action::ToggleCleanCategory(cat.id.to_string()));
+                list_card.addSubview(&make_switch(
+                    doc.mtm(),
+                    NSRect::new(NSPoint::new(w - 54.0, ry + 15.0), NSSize::new(38.0, 22.0)),
+                    checked,
+                    &self.target,
+                    sel!(onAction:),
+                    sw_tag,
+                ));
+                if idx + 1 < cats.len() {
+                    list_card.addSubview(&make_divider(
+                        doc.mtm(),
+                        NSRect::new(NSPoint::new(14.0, ry + row_h - 1.0), NSSize::new(w - 28.0, 1.0)),
+                        pal,
+                    ));
+                }
+            }
+            doc.addSubview(&list_card);
+            y += card_h + 12.0;
+        }
+        y
     }
 
     fn build_settings(&mut self, doc: &FlippedView, w: f64, pal: &Palette) -> f64 {
