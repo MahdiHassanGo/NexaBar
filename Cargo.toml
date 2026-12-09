@@ -1,6 +1,6 @@
 [package]
 name = "nexabar"
-version = "5.0.0"
+version = "5.0.1"
 edition = "2021"
 description = "Native macOS menu bar utility for system stats, per-app audio, clipboard history, and screenshot sync — rewritten in Rust."
 

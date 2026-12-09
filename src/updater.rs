@@ -118,7 +118,7 @@ pub fn current_version() -> String {
 
 pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases?per_page=50");
-    let out = Command::new("/usr/bin/curl")
+    if let Ok(out) = Command::new("/usr/bin/curl")
         .args([
             "-fsSL",
             "--max-time",
@@ -130,56 +130,184 @@ pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
             &url,
         ])
         .output()
+    {
+        if out.status.success() {
+            if let Ok(releases) = serde_json::from_slice::<Vec<GitHubRelease>>(&out.stdout)
+                .or_else(|_| serde_json::from_slice::<GitHubRelease>(&out.stdout).map(|r| vec![r]))
+            {
+                let Some(rel) = releases
+                    .into_iter()
+                    .filter(|r| !r.draft.unwrap_or(false))
+                    .max_by(|a, b| {
+                        SemanticVersion::parse(&a.tag_name).cmp(&SemanticVersion::parse(&b.tag_name))
+                    })
+                else {
+                    return Ok(None);
+                };
+
+                let cur = SemanticVersion::parse(&current_version());
+                let rem = SemanticVersion::parse(&rel.tag_name);
+                if rem <= cur {
+                    return Ok(None);
+                }
+
+                let dmg = rel
+                    .assets
+                    .into_iter()
+                    .find(|a| a.name.to_lowercase().ends_with(".dmg"));
+
+                return Ok(Some(UpdateInfo {
+                    version: rel.tag_name.trim_start_matches(['v', 'V']).to_string(),
+                    title: rel.name.unwrap_or_else(|| format!("NexaBar {}", rel.tag_name)),
+                    body: rel
+                        .body
+                        .unwrap_or_else(|| "No release notes provided.".to_string()),
+                    html_url: rel.html_url,
+                    dmg_url: dmg.as_ref().map(|d| d.browser_download_url.clone()),
+                    dmg_size: dmg.map(|d| d.size).unwrap_or(0),
+                }));
+            }
+        }
+    }
+
+    // Fallback when api.github.com returns 403 rate limit exceeded
+    check_latest_release_via_web()
+}
+
+fn check_latest_release_via_web() -> Result<Option<UpdateInfo>, String> {
+    let latest_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-fsSLI",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: NexaBar-App",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+            &latest_url,
+        ])
+        .output()
         .map_err(|e| format!("Network error: {e}"))?;
 
     if !out.status.success() {
         return Err("Could not connect to update server.".to_string());
     }
 
-    let releases: Vec<GitHubRelease> = serde_json::from_slice(&out.stdout)
-        .or_else(|_| serde_json::from_slice::<GitHubRelease>(&out.stdout).map(|r| vec![r]))
-        .map_err(|e| format!("Invalid update response: {e}"))?;
-
-    let newest = releases
-        .into_iter()
-        .filter(|r| !r.draft.unwrap_or(false))
-        .max_by(|a, b| SemanticVersion::parse(&a.tag_name).cmp(&SemanticVersion::parse(&b.tag_name)));
-
-    let Some(rel) = newest else {
+    let effective = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let Some(tag) = effective
+        .rsplit("/releases/tag/")
+        .next()
+        .filter(|t| !t.is_empty() && *t != effective)
+    else {
         return Ok(None);
     };
 
     let cur = SemanticVersion::parse(&current_version());
-    let rem = SemanticVersion::parse(&rel.tag_name);
-    if rem <= cur {
+    if SemanticVersion::parse(tag) <= cur {
         return Ok(None);
     }
 
-    let dmg = rel
-        .assets
-        .into_iter()
-        .find(|a| a.name.to_lowercase().ends_with(".dmg"));
+    let assets_url = format!(
+        "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/expanded_assets/{tag}"
+    );
+    let dmg_url = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--max-time", "12", "-H", "User-Agent: NexaBar-App", &assets_url])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let html = String::from_utf8_lossy(&o.stdout);
+            let rel_path = format!("/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/");
+            html.find(&rel_path).and_then(|idx| {
+                let rest = &html[idx..];
+                let end = rest.find('"')?;
+                let candidate = &rest[..end];
+                if candidate.to_lowercase().ends_with(".dmg") {
+                    Some(format!("https://github.com{candidate}"))
+                } else {
+                    None
+                }
+            })
+        });
+
+    let body = fetch_release_notes(tag)
+        .unwrap_or_else(|| format!("NexaBar {tag} is available on GitHub Releases."));
 
     Ok(Some(UpdateInfo {
-        version: rel.tag_name.trim_start_matches(['v', 'V']).to_string(),
-        title: rel.name.unwrap_or_else(|| format!("NexaBar {}", rel.tag_name)),
-        body: rel
-            .body
-            .unwrap_or_else(|| "No release notes provided.".to_string()),
-        html_url: rel.html_url,
-        dmg_url: dmg.as_ref().map(|d| d.browser_download_url.clone()),
-        dmg_size: dmg.map(|d| d.size).unwrap_or(0),
+        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        title: format!("NexaBar {tag}"),
+        body,
+        html_url: effective,
+        dmg_url,
+        dmg_size: 0,
     }))
 }
 
+fn extract_web_release_notes(html: &str) -> Option<String> {
+    let marker = "markdown-body";
+    let start_idx = html.find(marker)?;
+    let content_start = html[start_idx..].find('>')? + start_idx + 1;
+    let slice = &html[content_start..];
+    let end_idx = slice.find("</div>\n")
+        .or_else(|| slice.find("</div>"))
+        .unwrap_or_else(|| slice.len().min(8192));
+    let fragment = &slice[..end_idx];
+
+    let mut text = String::new();
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in fragment.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag_buf.clear();
+            }
+            '>' => {
+                in_tag = false;
+                let lower = tag_buf.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "li") {
+                    text.push_str("- ");
+                } else if matches!(
+                    lower.as_str(),
+                    "/p" | "/li" | "/h1" | "/h2" | "/h3" | "/h4" | "br" | "br/"
+                ) {
+                    text.push('\n');
+                }
+            }
+            _ if in_tag => tag_buf.push(ch),
+            _ => text.push(ch),
+        }
+    }
+
+    let decoded = text
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let cleaned: Vec<&str> = decoded
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.join("\n"))
+    }
+}
+
 pub fn fetch_release_notes(version: &str) -> Option<String> {
-    let tag = if version.starts_with('v') {
+    let tag = if version.starts_with('v') || version.starts_with('V') {
         version.to_string()
     } else {
         format!("v{version}")
     };
     let url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/tags/{tag}");
-    let out = Command::new("/usr/bin/curl")
+    if let Ok(out) = Command::new("/usr/bin/curl")
         .args([
             "-fsSL",
             "--max-time",
@@ -191,12 +319,25 @@ pub fn fetch_release_notes(version: &str) -> Option<String> {
             &url,
         ])
         .output()
+    {
+        if out.status.success() {
+            if let Ok(rel) = serde_json::from_slice::<GitHubRelease>(&out.stdout) {
+                if rel.body.is_some() {
+                    return rel.body;
+                }
+            }
+        }
+    }
+
+    let web_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag}");
+    let out = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--max-time", "10", "-H", "User-Agent: NexaBar-App", &web_url])
+        .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let rel: GitHubRelease = serde_json::from_slice(&out.stdout).ok()?;
-    rel.body
+    extract_web_release_notes(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn download_and_install_sync(release: &UpdateInfo) -> Result<bool, String> {
@@ -238,6 +379,13 @@ pub fn download_and_install_sync(release: &UpdateInfo) -> Result<bool, String> {
         return Ok(false);
     }
 
+    // Never try to overwrite a read-only Gatekeeper AppTranslocation mount
+    let target_app = if bundle_path.contains("/AppTranslocation/") {
+        "/Applications/NexaBar.app".to_string()
+    } else {
+        bundle_path
+    };
+
     let pid = std::process::id();
     let script = format!(
         r#"#!/bin/bash
@@ -245,6 +393,7 @@ exec > /tmp/nexabar_updater.log 2>&1
 PID={pid}
 DMG_PATH="{dmg}"
 TARGET_APP="{target}"
+STAGING_APP="${{TARGET_APP}}.staging"
 MOUNT_DIR="/tmp/nexabar_mount_$$"
 
 kill -15 "$PID" 2>/dev/null
@@ -252,24 +401,29 @@ for i in {{1..20}}; do
     if ! kill -0 "$PID" 2>/dev/null; then break; fi
     sleep 0.1
 done
-kill -9 "$PID" 2>/dev/null
+kill -9 "$PID" 2>/dev/null || true
 
 mkdir -p "$MOUNT_DIR"
-hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR" 2>/dev/null
-SOURCE_APP="$MOUNT_DIR/NexaBar.app"
-if [ -d "$SOURCE_APP" ]; then
-    rm -rf "$TARGET_APP" 2>/dev/null
-    cp -R "$SOURCE_APP" "$TARGET_APP" 2>/dev/null
-    xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+if hdiutil attach "$DMG_PATH" -nobrowse -readonly -noverify -noautoopen -mountpoint "$MOUNT_DIR"; then
+    SOURCE_APP="$MOUNT_DIR/NexaBar.app"
+    if [ -d "$SOURCE_APP" ]; then
+        rm -rf "$STAGING_APP"
+        if cp -R "$SOURCE_APP" "$STAGING_APP"; then
+            xattr -dr com.apple.quarantine "$STAGING_APP" 2>/dev/null || true
+            rm -rf "$TARGET_APP" && mv "$STAGING_APP" "$TARGET_APP"
+        else
+            rm -rf "$STAGING_APP"
+        fi
+    fi
+    hdiutil detach "$MOUNT_DIR" -force 2>/dev/null || true
 fi
-hdiutil detach "$MOUNT_DIR" -force 2>/dev/null || true
 rm -f "$DMG_PATH" 2>/dev/null
 sleep 0.3
 open "$TARGET_APP"
 "#,
         pid = pid,
         dmg = dest.to_string_lossy(),
-        target = bundle_path
+        target = target_app
     );
 
     let script_path = std::env::temp_dir().join("nexabar_updater.sh");
@@ -317,5 +471,14 @@ mod tests {
         assert!(SemanticVersion::parse("v5.0.0") > SemanticVersion::parse("4.2.0"));
         assert!(SemanticVersion::parse("v4.10.0") > SemanticVersion::parse("v4.2.0"));
         assert_eq!(SemanticVersion::parse("v4.2"), SemanticVersion::parse("4.2.0"));
+    }
+
+    #[test]
+    fn extract_web_notes_parses_html() {
+        let html = r#"<div class="markdown-body my-3"><h3>Changes</h3><ul><li>Fixed launch crash &amp; updater</li></ul></div>"#;
+        assert_eq!(
+            extract_web_release_notes(html).as_deref(),
+            Some("Changes\n- Fixed launch crash & updater")
+        );
     }
 }

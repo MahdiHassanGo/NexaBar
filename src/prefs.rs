@@ -21,6 +21,10 @@ pub fn register_defaults() {
     if defaults().objectForKey(&NSString::from_str("enableCaptureHotKey")).is_none() {
         set_bool("enableCaptureHotKey", true);
     }
+    let mode = get_string("menuBarMode", "");
+    if mode.is_empty() || mode == "full" {
+        set_string("menuBarMode", "compact");
+    }
 }
 
 pub fn get_string(key: &str, default: &str) -> String {

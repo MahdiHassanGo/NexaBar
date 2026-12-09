@@ -129,6 +129,12 @@ define_class!(
         fn app_will_terminate(&self, _notif: &NSNotification) {
             with_app(|app| app.on_terminate());
         }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn app_should_handle_reopen(&self, _sender: &NSApplication, _flag: bool) -> bool {
+            with_app(|app| app.open_main_popover());
+            true
+        }
     }
 
     impl NexaActionTarget {

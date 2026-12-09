@@ -517,18 +517,37 @@ pub fn resolve_is_dark(pref: &str) -> bool {
     match pref {
         "dark" => true,
         "light" => false,
-        _ => unsafe {
-            let eff: Option<Retained<NSAppearance>> =
-                msg_send![objc2::class!(NSApp), effectiveAppearance];
-            if let Some(app) = eff {
-                let best = app.bestMatchFromAppearancesWithNames(&objc2_foundation::NSArray::from_slice(&[
-                    NSAppearanceNameAqua,
-                    NSAppearanceNameDarkAqua,
-                ]));
-                return best.map(|b| &*b == NSAppearanceNameDarkAqua).unwrap_or(false);
+        _ => {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                let eff: Option<Retained<NSAppearance>> =
+                    unsafe { msg_send![&*app, effectiveAppearance] };
+                if let Some(appearance) = eff {
+                    let best = unsafe {
+                        appearance.bestMatchFromAppearancesWithNames(
+                            &objc2_foundation::NSArray::from_slice(&[
+                                NSAppearanceNameAqua,
+                                NSAppearanceNameDarkAqua,
+                            ]),
+                        )
+                    };
+                    return unsafe { best.map(|b| &*b == NSAppearanceNameDarkAqua).unwrap_or(false) };
+                }
             }
             false
-        },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_is_dark;
+
+    #[test]
+    fn resolve_is_dark_handles_all_modes_without_panic() {
+        assert!(resolve_is_dark("dark"));
+        assert!(!resolve_is_dark("light"));
+        let _ = resolve_is_dark("system");
     }
 }
 
