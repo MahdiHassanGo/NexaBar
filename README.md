@@ -6,7 +6,7 @@
 
 **Your Mac. One glance away.**
 
-NexaBar is a native macOS menu-bar utility written in **Rust** (AppKit via `objc2` + CoreAudio/IOKit/Carbon FFI), combining real-time hardware monitoring, per-application audio mixing, clipboard history (text & images), screenshot sync, and silent auto-updates in a single sleek menu-bar application.
+NexaBar is a native macOS menu-bar utility written in **Rust** (AppKit via `objc2` + CoreAudio/IOKit/Carbon FFI), combining real-time hardware monitoring, per-application audio mixing, clipboard history (text & images), screenshot sync, Mole-style safe storage cleaning, and silent auto-updates in a single sleek menu-bar application.
 
 ---
 
@@ -16,6 +16,7 @@ NexaBar is a native macOS menu-bar utility written in **Rust** (AppKit via `objc
 - **🔊 Per-App Audio Mixer**: Individual volume controls for running applications (Brave, Chrome, Discord, Spotify, Teams, etc.) using macOS CoreAudio process taps (`AudioHardwareCreateProcessTap`) and device switching.
 - **🎧 Device Output Selector**: Instantly switch output between AirPods, Speakers, HDMI, or HiFi DACs with one click.
 - **📋 Rich Clipboard History**: Persistent text & image history with thumbnail previews, 24-hour auto-retention, and global `Cmd + Shift + V` hotkey toggle.
+- **🧹 Storage Cleaner (Mole-Safe UI)**: Scans and cleans User Caches & Logs, Browser Caches (automatically skipping running browsers), Developer Caches (Xcode, Cargo, npm, Yarn, pnpm, pip/uv, Homebrew, Gradle), App Logs/Firmware, and opt-in Trash — with built-in safety guards for credentials, Chromium extensions, AI tool data, local models, and symlinks.
 - **📸 Screenshot Sync & Capture**:
   - **Auto-Sync `⌘⇧4`**: Automatically detects macOS native screenshots, copies them directly to system clipboard, and registers them into NexaBar history without manual copying.
   - **Global Hotkey `⌥⌘4`**: Press Option + Command + 4 anywhere to select and copy an area to clipboard with zero delay.
