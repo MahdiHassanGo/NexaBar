@@ -1,7 +1,7 @@
 use crate::audio::{
     self, AppAudioItem, AudioDeviceItem, AudioObjectID, PerAppAudioEngine,
 };
-use crate::cleaner::{self, CleanCategory, CleanOutcome};
+use crate::cleaner;
 use crate::clipboard::{ClipboardItem, ClipboardManager, ClipboardType};
 use crate::fmt;
 use crate::hotkey::{
@@ -83,9 +83,8 @@ pub enum Action {
     CheckForUpdates,
     ShowUpdateWindow,
     CloseClipboardPopover,
-    ScanClean,
-    RunClean,
-    ToggleCleanCategory(String),
+    LaunchCleanTerminal(bool), // true = dry run preview
+    ToggleCleanIncludeTrash,
 }
 
 enum BgMessage {
@@ -96,8 +95,6 @@ enum BgMessage {
     UpdateInstallResult(Result<bool, String>),
     AppAudioError(String),
     FetchedWhatsNew(String, String),
-    CleanScanned(Vec<CleanCategory>),
-    CleanCompleted(CleanOutcome),
 }
 
 thread_local! {
@@ -295,12 +292,7 @@ pub struct AppController {
     update_status: UpdateStatus,
     available_release: Option<UpdateInfo>,
 
-    clean_categories: Vec<CleanCategory>,
-    clean_selected: HashMap<String, bool>,
-    clean_scanning: bool,
-    clean_running: bool,
-    clean_scanned: bool,
-    clean_last_result: Option<CleanOutcome>,
+    clean_include_trash: bool,
 
     bg_tx: mpsc::Sender<BgMessage>,
     bg_rx: Receiver<BgMessage>,
@@ -375,12 +367,7 @@ impl AppController {
             toast_until: None,
             update_status: UpdateStatus::Idle,
             available_release: None,
-            clean_categories: Vec::new(),
-            clean_selected: HashMap::new(),
-            clean_scanning: false,
-            clean_running: false,
-            clean_scanned: false,
-            clean_last_result: None,
+            clean_include_trash: false,
             bg_tx,
             bg_rx,
             timers: Vec::new(),
@@ -667,69 +654,8 @@ impl AppController {
                     }
                     self.show_whats_new_window(&ver, &body);
                 }
-                BgMessage::CleanScanned(cats) => {
-                    self.clean_scanning = false;
-                    self.clean_scanned = true;
-                    for c in &cats {
-                        self.clean_selected
-                            .entry(c.id.to_string())
-                            .or_insert(c.default_enabled);
-                    }
-                    self.clean_categories = cats;
-                    if self.popover.isShown() && self.selected_tab == Tab::Clean {
-                        self.rebuild_main_ui();
-                    }
-                }
-                BgMessage::CleanCompleted(outcome) => {
-                    self.clean_running = false;
-                    let freed_str = fmt::format_bytes(outcome.freed_bytes);
-                    let mut parts = vec![format!("Cleaned {freed_str} ({} items)", outcome.removed_count)];
-                    if outcome.failed_count > 0 {
-                        parts.push(format!("{} skipped", outcome.failed_count));
-                    }
-                    if let Some(ref note) = outcome.admin_note {
-                        parts.push(note.clone());
-                    }
-                    self.clean_last_result = Some(outcome);
-                    self.refresh_monitor();
-                    self.start_clean_scan();
-                    self.show_toast(&parts.join(" · "));
-                }
             }
         }
-    }
-
-    fn start_clean_scan(&mut self) {
-        if self.clean_scanning || self.clean_running {
-            return;
-        }
-        self.clean_scanning = true;
-        if self.popover.isShown() && self.selected_tab == Tab::Clean {
-            self.rebuild_main_ui();
-        }
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let cats = cleaner::scan_all();
-            let _ = tx.send(BgMessage::CleanScanned(cats));
-        });
-    }
-
-    fn start_clean_run(&mut self) {
-        if self.clean_running || self.clean_scanning || self.clean_categories.is_empty() {
-            return;
-        }
-        self.clean_running = true;
-        self.clean_last_result = None;
-        if self.popover.isShown() && self.selected_tab == Tab::Clean {
-            self.rebuild_main_ui();
-        }
-        let cats = self.clean_categories.clone();
-        let sel = self.clean_selected.clone();
-        let tx = self.bg_tx.clone();
-        std::thread::spawn(move || {
-            let outcome = cleaner::clean_selected(&cats, &sel);
-            let _ = tx.send(BgMessage::CleanCompleted(outcome));
-        });
     }
 
     fn refresh_monitor(&self) {
@@ -1210,11 +1136,7 @@ impl AppController {
         match act {
             Action::SelectTab(tab) => {
                 self.selected_tab = tab;
-                if tab == Tab::Clean && !self.clean_scanned && !self.clean_scanning {
-                    self.start_clean_scan();
-                } else {
-                    self.rebuild_main_ui();
-                }
+                self.rebuild_main_ui();
             }
             Action::CaptureSelection => self.capture_selection(),
             Action::ToggleClipboardPopover => self.toggle_clipboard_popover(),
@@ -1414,12 +1336,20 @@ impl AppController {
                     unsafe { self.clipboard_popover.performClose(None) };
                 }
             }
-            Action::ScanClean => self.start_clean_scan(),
-            Action::RunClean => self.start_clean_run(),
-            Action::ToggleCleanCategory(id) => {
+            Action::LaunchCleanTerminal(dry_run) => {
+                unsafe { self.popover.performClose(None) };
+                match cleaner::launch_clean_in_terminal(dry_run, self.clean_include_trash) {
+                    Ok(()) => self.show_toast(if dry_run {
+                        "Opened dry-run preview in Terminal"
+                    } else {
+                        "Opened Deep Clean in Terminal"
+                    }),
+                    Err(e) => self.show_toast(&e),
+                }
+            }
+            Action::ToggleCleanIncludeTrash => {
                 let sw: &NSSwitch = unsafe { &*(sender as *const AnyObject as *const NSSwitch) };
-                self.clean_selected.insert(id, sw.state() == 1);
-                self.rebuild_main_ui();
+                self.clean_include_trash = sw.state() == 1;
             }
         }
     }
@@ -2772,48 +2702,28 @@ impl AppController {
 
     fn build_clean(&mut self, doc: &FlippedView, w: f64, pal: &Palette) -> f64 {
         let mut y = 4.0;
-        let selected_bytes: u64 = self
-            .clean_categories
-            .iter()
-            .filter(|c| self.clean_selected.get(c.id).copied().unwrap_or(c.default_enabled))
-            .map(|c| c.bytes)
-            .sum();
-        let detail = if self.clean_running {
-            "Cleaning...".to_string()
-        } else if self.clean_scanning {
-            "Scanning...".to_string()
-        } else if self.clean_scanned {
-            format!("{} ready", fmt::format_bytes(selected_bytes))
-        } else {
-            String::new()
-        };
+        let free_gb = (self.snapshot.disk_total_gb - self.snapshot.disk_used_gb).max(0.0);
+        let detail = format!("{} free", fmt::format_gigabytes(free_gb));
         doc.addSubview(&make_section_heading(doc.mtm(), y, w, "Storage cleaner", &detail, pal));
         y += 24.0;
 
-        // Summary & Actions Card
-        let summary_h = if self.clean_last_result.is_some() { 98.0 } else { 82.0 };
-        let hero = make_card(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, summary_h)), pal, 16.0);
-        let headline = if self.clean_running {
-            "Cleaning selected caches...".to_string()
-        } else if self.clean_scanning {
-            "Scanning caches and logs...".to_string()
-        } else {
-            format!("{} reclaimable", fmt::format_bytes(selected_bytes))
-        };
+        // Terminal Launcher Card
+        let hero_h = 132.0;
+        let hero = make_card(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, hero_h)), pal, 16.0);
         hero.addSubview(&make_label(
             doc.mtm(),
             NSRect::new(NSPoint::new(16.0, 14.0), NSSize::new(w - 32.0, 18.0)),
-            &headline,
-            13.5,
+            "Interactive Deep Clean",
+            13.0,
             true,
-            true,
+            false,
             ns_color(pal.ink, 1.0),
             NSTextAlignment::Left,
         ));
         hero.addSubview(&make_label(
             doc.mtm(),
-            NSRect::new(NSPoint::new(16.0, 35.0), NSSize::new(w - 32.0, 14.0)),
-            "Protected: credentials, extensions, AI data & running apps",
+            NSRect::new(NSPoint::new(16.0, 34.0), NSSize::new(w - 32.0, 14.0)),
+            "Opens Terminal, prompts for Touch ID / sudo, and cleans live",
             10.0,
             false,
             false,
@@ -2821,165 +2731,98 @@ impl AppController {
             NSTextAlignment::Left,
         ));
 
-        let mut btn_y = 54.0;
-        if let Some(ref res) = self.clean_last_result {
-            let mut status_line = format!(
-                "Last clean: freed {} ({} removed)",
-                fmt::format_bytes(res.freed_bytes),
-                res.removed_count
-            );
-            if let Some(ref note) = res.admin_note {
-                status_line = format!("{status_line} · {note}");
-            }
-            hero.addSubview(&make_label(
-                doc.mtm(),
-                NSRect::new(NSPoint::new(16.0, 50.0), NSSize::new(w - 32.0, 14.0)),
-                &status_line,
-                10.0,
-                true,
-                false,
-                ns_color(pal.accent, 1.0),
-                NSTextAlignment::Left,
-            ));
-            btn_y = 67.0;
-        }
-
-        let scan_tag = self.push_main_action(Action::ScanClean);
-        let rescan_btn = make_pill_button(
+        hero.addSubview(&make_label(
             doc.mtm(),
-            NSRect::new(NSPoint::new(16.0, btn_y), NSSize::new(86.0, 24.0)),
-            if self.clean_scanning { "Scanning" } else { "Rescan" },
+            NSRect::new(NSPoint::new(16.0, 59.0), NSSize::new(w - 86.0, 15.0)),
+            "Include Trash (~/.Trash)",
+            11.0,
+            false,
+            false,
+            ns_color(pal.ink, 1.0),
+            NSTextAlignment::Left,
+        ));
+        let trash_tag = self.push_main_action(Action::ToggleCleanIncludeTrash);
+        hero.addSubview(&make_switch(
+            doc.mtm(),
+            NSRect::new(NSPoint::new(w - 54.0, 56.0), NSSize::new(38.0, 22.0)),
+            self.clean_include_trash,
+            &self.target,
+            sel!(onAction:),
+            trash_tag,
+        ));
+
+        let dry_tag = self.push_main_action(Action::LaunchCleanTerminal(true));
+        hero.addSubview(&make_pill_button(
+            doc.mtm(),
+            NSRect::new(NSPoint::new(16.0, 92.0), NSSize::new(112.0, 26.0)),
+            "Preview (Dry Run)",
             false,
             pal,
             &self.target,
             sel!(onAction:),
-            scan_tag,
-        );
-        hero.addSubview(&rescan_btn);
+            dry_tag,
+        ));
 
-        let admin_checked = self.clean_categories.iter().any(|c| {
-            c.requires_admin
-                && self
-                    .clean_selected
-                    .get(c.id)
-                    .copied()
-                    .unwrap_or(c.default_enabled)
-        });
-        let can_clean =
-            (selected_bytes > 0 || admin_checked) && !self.clean_running && !self.clean_scanning;
-        let clean_label = if self.clean_running {
-            "Cleaning...".to_string()
-        } else if selected_bytes > 0 && admin_checked {
-            format!("Clean {} + System", fmt::format_bytes(selected_bytes))
-        } else if selected_bytes > 0 {
-            format!("Clean {}", fmt::format_bytes(selected_bytes))
-        } else if admin_checked {
-            "Clean System (Touch ID)".to_string()
-        } else {
-            "Nothing to clean".to_string()
-        };
-        let clean_tag = self.push_main_action(Action::RunClean);
-        let clean_btn = make_pill_button(
+        let clean_tag = self.push_main_action(Action::LaunchCleanTerminal(false));
+        hero.addSubview(&make_pill_button(
             doc.mtm(),
-            NSRect::new(NSPoint::new(110.0, btn_y), NSSize::new(w - 126.0, 24.0)),
-            &clean_label,
-            can_clean,
+            NSRect::new(NSPoint::new(136.0, 92.0), NSSize::new(w - 152.0, 26.0)),
+            "Deep Clean in Terminal",
+            true,
             pal,
             &self.target,
             sel!(onAction:),
             clean_tag,
-        );
-        hero.addSubview(&clean_btn);
+        ));
         doc.addSubview(&hero);
-        y += summary_h + 12.0;
+        y += hero_h + 14.0;
 
-        // Category Rows Card
-        if !self.clean_categories.is_empty() {
-            let row_h = 54.0;
-            let cats = self.clean_categories.clone();
-            let card_h = cats.len() as f64 * row_h + 8.0;
-            let list_card = make_card(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, card_h)), pal, 16.0);
-            for (idx, cat) in cats.iter().enumerate() {
-                let ry = 4.0 + idx as f64 * row_h;
-                let checked = self
-                    .clean_selected
-                    .get(cat.id)
-                    .copied()
-                    .unwrap_or(cat.default_enabled);
+        // Coverage & Protection Card
+        doc.addSubview(&make_section_heading(doc.mtm(), y, w, "What gets cleaned & protected", "", pal));
+        y += 22.0;
 
-                list_card.addSubview(&make_label(
+        let rows = [
+            ("User & App Caches", "~/Library/Caches, Logs, CrashReporter & firmware"),
+            ("Closed Browsers", "Safari, Chrome, Brave, Arc, Edge, Firefox (skips running)"),
+            ("Developer Tooling", "Xcode DerivedData, Cargo, npm, Yarn, pnpm, pip/uv, Brew"),
+            ("System & Metal (sudo)", "/Library/Caches, DiagnosticReports, /private/var/log"),
+            ("Always Protected", "Keys (.ssh/.gnupg), browser extensions, AI data & symlinks"),
+        ];
+        let row_h = 42.0;
+        let card_h = rows.len() as f64 * row_h + 8.0;
+        let card2 = make_card(doc.mtm(), NSRect::new(NSPoint::new(0.0, y), NSSize::new(w, card_h)), pal, 16.0);
+        for (idx, (title, sub)) in rows.iter().enumerate() {
+            let ry = 4.0 + idx as f64 * row_h;
+            card2.addSubview(&make_label(
+                doc.mtm(),
+                NSRect::new(NSPoint::new(14.0, ry + 6.0), NSSize::new(w - 28.0, 14.0)),
+                title,
+                11.0,
+                true,
+                false,
+                ns_color(pal.ink, 1.0),
+                NSTextAlignment::Left,
+            ));
+            card2.addSubview(&make_label(
+                doc.mtm(),
+                NSRect::new(NSPoint::new(14.0, ry + 22.0), NSSize::new(w - 28.0, 13.0)),
+                sub,
+                9.5,
+                false,
+                false,
+                ns_color(pal.secondary, 1.0),
+                NSTextAlignment::Left,
+            ));
+            if idx + 1 < rows.len() {
+                card2.addSubview(&make_divider(
                     doc.mtm(),
-                    NSRect::new(NSPoint::new(14.0, ry + 8.0), NSSize::new(190.0, 16.0)),
-                    cat.title,
-                    11.5,
-                    true,
-                    false,
-                    ns_color(pal.ink, 1.0),
-                    NSTextAlignment::Left,
+                    NSRect::new(NSPoint::new(14.0, ry + row_h - 1.0), NSSize::new(w - 28.0, 1.0)),
+                    pal,
                 ));
-                let sub_owned;
-                let sub = if let Some(ref note) = cat.skipped_note {
-                    note.as_str()
-                } else if cat.item_count > 0 {
-                    sub_owned = format!("{} items · {}", cat.item_count, cat.subtitle);
-                    sub_owned.as_str()
-                } else {
-                    cat.subtitle
-                };
-                list_card.addSubview(&make_label(
-                    doc.mtm(),
-                    NSRect::new(NSPoint::new(14.0, ry + 26.0), NSSize::new(w - 110.0, 14.0)),
-                    sub,
-                    9.5,
-                    false,
-                    false,
-                    ns_color(pal.secondary, 1.0),
-                    NSTextAlignment::Left,
-                ));
-                let size_text = if cat.bytes > 0 {
-                    fmt::format_bytes(cat.bytes)
-                } else if cat.requires_admin {
-                    "Touch ID".to_string()
-                } else {
-                    "Clean".to_string()
-                };
-                list_card.addSubview(&make_label(
-                    doc.mtm(),
-                    NSRect::new(NSPoint::new(w - 134.0, ry + 11.0), NSSize::new(72.0, 14.0)),
-                    &size_text,
-                    10.5,
-                    true,
-                    true,
-                    ns_color(
-                        if (cat.bytes > 0 || cat.requires_admin) && checked {
-                            pal.accent
-                        } else {
-                            pal.secondary
-                        },
-                        1.0,
-                    ),
-                    NSTextAlignment::Right,
-                ));
-                let sw_tag = self.push_main_action(Action::ToggleCleanCategory(cat.id.to_string()));
-                list_card.addSubview(&make_switch(
-                    doc.mtm(),
-                    NSRect::new(NSPoint::new(w - 54.0, ry + 15.0), NSSize::new(38.0, 22.0)),
-                    checked,
-                    &self.target,
-                    sel!(onAction:),
-                    sw_tag,
-                ));
-                if idx + 1 < cats.len() {
-                    list_card.addSubview(&make_divider(
-                        doc.mtm(),
-                        NSRect::new(NSPoint::new(14.0, ry + row_h - 1.0), NSSize::new(w - 28.0, 1.0)),
-                        pal,
-                    ));
-                }
             }
-            doc.addSubview(&list_card);
-            y += card_h + 12.0;
         }
+        doc.addSubview(&card2);
+        y += card_h + 12.0;
         y
     }
 
