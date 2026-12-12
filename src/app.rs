@@ -220,6 +220,15 @@ define_class!(
             });
         }
 
+        #[unsafe(method(onWhatsNewTick:))]
+        fn on_whats_new_tick(&self, _timer: &NSTimer) {
+            with_app(|app| {
+                if let Some((ver, body)) = app.pending_whats_new.take() {
+                    app.show_whats_new_window(&ver, &body);
+                }
+            });
+        }
+
         #[unsafe(method(onMenuAction:))]
         fn on_menu_action(&self, sender: Option<&AnyObject>) {
             let Some(s) = sender else { return };
@@ -291,6 +300,7 @@ pub struct AppController {
 
     update_status: UpdateStatus,
     available_release: Option<UpdateInfo>,
+    pending_whats_new: Option<(String, String)>,
 
     clean_include_trash: bool,
 
@@ -367,6 +377,7 @@ impl AppController {
             toast_until: None,
             update_status: UpdateStatus::Idle,
             available_release: None,
+            pending_whats_new: None,
             clean_include_trash: false,
             bg_tx,
             bg_rx,
@@ -428,10 +439,20 @@ impl AppController {
         self.refresh_monitor();
         self.refresh_audio();
 
-        // Check post-update What's New
+        // Check post-update What's New (delay cached window slightly so Accessory app finishes activating)
         if let Some((ver, body)) = updater::check_whats_new_pending() {
             if !body.trim().is_empty() {
-                self.show_whats_new_window(&ver, &body);
+                self.pending_whats_new = Some((ver, body));
+                unsafe {
+                    let t_wn = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        1.2,
+                        &self.target,
+                        sel!(onWhatsNewTick:),
+                        None,
+                        false,
+                    );
+                    self.timers.push(t_wn);
+                }
             } else {
                 let tx = self.bg_tx.clone();
                 std::thread::spawn(move || {
@@ -465,7 +486,7 @@ impl AppController {
                 true,
             );
             let t_upd = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                14400.0,
+                600.0,
                 &self.target,
                 sel!(onUpdateTick:),
                 None,
@@ -475,13 +496,14 @@ impl AppController {
 
             // Initial update check 4s after launch
             if prefs::get_bool("autoCheckUpdates", true) {
-                let _t_init = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                let t_init = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
                     4.0,
                     &self.target,
                     sel!(onUpdateTick:),
                     None,
                     false,
                 );
+                self.timers.push(t_init);
             }
         }
 
@@ -682,7 +704,10 @@ impl AppController {
     }
 
     fn check_updates(&mut self, user_initiated: bool) {
-        if self.update_status == UpdateStatus::Checking {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Downloading | UpdateStatus::Installing
+        ) {
             return;
         }
         self.update_status = UpdateStatus::Checking;
@@ -697,7 +722,16 @@ impl AppController {
     }
 
     fn start_install_update(&mut self, release: UpdateInfo) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Downloading | UpdateStatus::Installing
+        ) {
+            return;
+        }
         self.update_status = UpdateStatus::Downloading;
+        if self.popover.isShown() && self.selected_tab == Tab::Settings {
+            self.rebuild_main_ui();
+        }
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let res = updater::download_and_install_sync(&release);

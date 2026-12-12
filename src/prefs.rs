@@ -55,6 +55,10 @@ pub fn set_bool(key: &str, value: bool) {
     defaults().setBool_forKey(value, &k);
 }
 
+pub fn synchronize() {
+    defaults().synchronize();
+}
+
 pub fn get_json_map<T: serde::de::DeserializeOwned>(key: &str) -> HashMap<String, T> {
     let raw = get_string(key, "");
     if raw.is_empty() {

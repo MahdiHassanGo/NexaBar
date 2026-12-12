@@ -174,36 +174,72 @@ pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
     check_latest_release_via_web()
 }
 
-fn check_latest_release_via_web() -> Result<Option<UpdateInfo>, String> {
-    let latest_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
-    let out = Command::new("/usr/bin/curl")
-        .args([
-            "-fsSLI",
-            "--max-time",
-            "15",
-            "-H",
-            "User-Agent: NexaBar-App",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{url_effective}",
-            &latest_url,
-        ])
-        .output()
-        .map_err(|e| format!("Network error: {e}"))?;
-
-    if !out.status.success() {
-        return Err("Could not connect to update server.".to_string());
+fn parse_atom_latest_tag(atom_xml: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let mut best: Option<(SemanticVersion, String)> = None;
+    let mut rest = atom_xml;
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        let end = after.find(['"', '\'', '<', '&']).unwrap_or(after.len());
+        let tag = after[..end].trim();
+        if !tag.is_empty() && !tag.contains('/') {
+            let ver = SemanticVersion::parse(tag);
+            if best.as_ref().map(|(b, _)| &ver > b).unwrap_or(true) {
+                best = Some((ver, tag.to_string()));
+            }
+        }
+        rest = &after[end..];
     }
+    best.map(|(_, t)| t)
+}
 
-    let effective = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let Some(tag) = effective
-        .rsplit("/releases/tag/")
-        .next()
-        .filter(|t| !t.is_empty() && *t != effective)
-    else {
-        return Ok(None);
+fn check_latest_release_via_web() -> Result<Option<UpdateInfo>, String> {
+    // Try Atom feed first: updates immediately without API rate limits or /latest CDN lag
+    let atom_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases.atom");
+    let atom_tag = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--max-time", "12", "-H", "User-Agent: NexaBar-App", &atom_url])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_atom_latest_tag(&String::from_utf8_lossy(&o.stdout)));
+
+    let (tag, html_url) = if let Some(t) = atom_tag {
+        let page = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{t}");
+        (t, page)
+    } else {
+        let latest_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
+        let out = Command::new("/usr/bin/curl")
+            .args([
+                "-fsSLI",
+                "--max-time",
+                "15",
+                "-H",
+                "User-Agent: NexaBar-App",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}",
+                &latest_url,
+            ])
+            .output()
+            .map_err(|e| format!("Network error: {e}"))?;
+
+        if !out.status.success() {
+            return Err("Could not connect to update server.".to_string());
+        }
+
+        let effective = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let Some(t) = effective
+            .rsplit("/releases/tag/")
+            .next()
+            .filter(|t| !t.is_empty() && *t != effective)
+            .map(|s| s.to_string())
+        else {
+            return Ok(None);
+        };
+        (t, effective)
     };
+    let tag = tag.as_str();
 
     let cur = SemanticVersion::parse(&current_version());
     if SemanticVersion::parse(tag) <= cur {
@@ -240,7 +276,7 @@ fn check_latest_release_via_web() -> Result<Option<UpdateInfo>, String> {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         title: format!("NexaBar {tag}"),
         body,
-        html_url: effective,
+        html_url,
         dmg_url,
         dmg_size: 0,
     }))
@@ -371,6 +407,7 @@ pub fn download_and_install_sync(release: &UpdateInfo) -> Result<bool, String> {
     prefs::set_string("pendingWhatsNewVersion", &release.version);
     prefs::set_string("pendingWhatsNewBody", &release.body);
     prefs::set_bool("showWhatsNewOnLaunch", true);
+    prefs::synchronize();
 
     let bundle_path = NSBundle::mainBundle().bundlePath().to_string();
     let is_app_bundle = bundle_path.ends_with(".app") && !bundle_path.contains("/target/");
@@ -419,7 +456,7 @@ if hdiutil attach "$DMG_PATH" -nobrowse -readonly -noverify -noautoopen -mountpo
 fi
 rm -f "$DMG_PATH" 2>/dev/null
 sleep 0.3
-open "$TARGET_APP"
+open -n "$TARGET_APP"
 "#,
         pid = pid,
         dmg = dest.to_string_lossy(),
@@ -480,5 +517,16 @@ mod tests {
             extract_web_release_notes(html).as_deref(),
             Some("Changes\n- Fixed launch crash & updater")
         );
+    }
+
+    #[test]
+    fn atom_feed_extracts_highest_semver_tag() {
+        let xml = r#"
+        <feed>
+          <entry><link href="https://github.com/MahdiHassanGo/NexaBar/releases/tag/v5.0.1"/></entry>
+          <entry><link href="https://github.com/MahdiHassanGo/NexaBar/releases/tag/v5.2.1"/></entry>
+          <entry><link href="https://github.com/MahdiHassanGo/NexaBar/releases/tag/v5.2.0"/></entry>
+        </feed>"#;
+        assert_eq!(parse_atom_latest_tag(xml).as_deref(), Some("v5.2.1"));
     }
 }
