@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${VERSION:-5.2.1}"
-BUILD_NUMBER="${BUILD_NUMBER:-14}"
+VERSION="${VERSION:-5.3.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-15}"
 APP_DIR="$ROOT/dist/NexaBar.app"
 
 printf "\n▸ Building NexaBar %s (Rust)\n" "$VERSION"

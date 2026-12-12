@@ -2816,11 +2816,11 @@ impl AppController {
         y += 22.0;
 
         let rows = [
-            ("User & App Caches", "~/Library/Caches, Logs, CrashReporter & firmware"),
-            ("Closed Browsers", "Safari, Chrome, Brave, Arc, Edge, Firefox (skips running)"),
-            ("Developer Tooling", "Xcode DerivedData, Cargo, npm, Yarn, pnpm, pip/uv, Brew"),
-            ("System & Metal (sudo)", "/Library/Caches, DiagnosticReports, /private/var/log"),
-            ("Always Protected", "Keys (.ssh/.gnupg), browser extensions, AI data & symlinks"),
+            ("Containers & App Caches", "Sandboxed Containers, Application Support, Orphan leftovers"),
+            ("Browsers & Updates", "Closed Safari/Chrome/Brave/Arc/Edge/Firefox + old versions"),
+            ("Developer & Packages", "Xcode DerivedData, Simulators, Cargo, npm, pip, Homebrew"),
+            ("System & Installers", "/Library/Caches, logs, wallpapers, Metal & old macOS setups"),
+            ("Always Protected", "Keys, browser extensions, AI data, running apps & symlinks"),
         ];
         let row_h = 42.0;
         let card_h = rows.len() as f64 * row_h + 8.0;

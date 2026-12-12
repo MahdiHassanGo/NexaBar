@@ -17,9 +17,9 @@ NexaBar is a native macOS menu-bar utility written in **Rust** (AppKit via `objc
 - **🎧 Device Output Selector**: Instantly switch output between AirPods, Speakers, HDMI, or HiFi DACs with one click.
 - **📋 Rich Clipboard History**: Persistent text & image history with thumbnail previews, 24-hour auto-retention, and global `Cmd + Shift + V` hotkey toggle.
 - **🧹 Interactive Storage Cleaner (Terminal Deep Clean)**:
-  - Launches directly into macOS Terminal with live section progress, Touch ID / `sudo` elevation for system directories, and an optional **Preview (Dry Run)** mode.
-  - Cleans User Caches & Logs, Closed Browser Caches (Safari, Chrome, Brave, Arc, Edge, Vivaldi, Firefox), Developer Caches (Xcode DerivedData/Archives, Cargo, rustup, npm, Yarn, pnpm, Bun, Turbo, Vite, pip/uv, Homebrew, Go, Gradle), App Crash Logs & Firmware, System Caches/Logs/Metal shader caches, and opt-in Trash.
-  - Built-in safety denylist protects SSH/GPG/AWS credentials, browser extension storage, AI tool data, local model stores, active power telemetry, software updates, and symlinks.
+  - Launches directly into macOS Terminal with live section-by-section progress, Touch ID / `sudo` elevation for system paths, and **Preview (Dry Run)** mode.
+  - Deep-cleans User Caches, Mail Downloads (30d+), idle incomplete downloads, Sandboxed App & Group Containers, Closed Browsers & old Chromium framework versions, Application Support & Saved State caches, Orphaned app leftovers (30d+), Developer Caches + `brew cleanup` / `xcrun simctl delete unavailable`, old macOS installers (14d+), aerial wallpaper caches, and System/Metal caches.
+  - Built-in safety guards protect SSH/GPG/AWS credentials, browser extension storage, AI tool data, local models, running apps, active power telemetry, software updates, and symlinks.
 - **📸 Screenshot Sync & Capture**:
   - **Auto-Sync `⌘⇧4`**: Automatically detects macOS native screenshots, copies them directly to system clipboard, and registers them into NexaBar history without manual copying.
   - **Global Hotkey `⌥⌘4`**: Press Option + Command + 4 anywhere to select and copy an area to clipboard with zero delay.
