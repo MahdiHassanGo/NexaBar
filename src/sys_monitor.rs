@@ -165,20 +165,15 @@ struct SmcPLimitData {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct SmcKeyInfo {
-    data_size: u32,
-    data_type: u32,
-    data_attributes: u8,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct SmcKeyData {
     key: u32,
     vers: SmcVersion,
     p_limit_data: SmcPLimitData,
-    key_info: SmcKeyInfo,
+    // Flattened so C ABI matches Swift/AppleSMC 80-byte stride without nested-struct tail padding
+    key_info_data_size: u32,
+    key_info_data_type: u32,
+    key_info_data_attributes: u8,
     padding: u16,
     result: u8,
     status: u8,
@@ -260,14 +255,14 @@ impl SmcClient {
                 &mut out_size,
             )
         };
-        if kr != KERN_SUCCESS || output.key_info.data_size == 0 {
+        if kr != KERN_SUCCESS || output.key_info_data_size == 0 {
             return None;
         }
 
-        let data_size = output.key_info.data_size;
-        let data_type = fourcc_to_str(output.key_info.data_type);
+        let data_size = output.key_info_data_size;
+        let data_type = fourcc_to_str(output.key_info_data_type);
 
-        input.key_info.data_size = data_size;
+        input.key_info_data_size = data_size;
         input.data8 = 5; // readBytes
         out_size = stride;
         let kr = unsafe {
@@ -591,12 +586,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_returns_valid_memory_and_disk() {
+    fn smc_key_data_matches_kernel_abi_and_reads_temp() {
+        assert_eq!(size_of::<SmcKeyData>(), 80);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, padding), 38);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, data8), 42);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, data32), 44);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, bytes), 48);
+
         let mut mon = SystemMonitor::new();
         let snap = mon.snapshot();
         assert!(snap.memory_total_gb > 0.0);
         assert!(snap.disk_total_gb > 0.0);
         assert!(snap.memory_percent >= 0.0 && snap.memory_percent <= 100.0);
         assert!(snap.disk_percent >= 0.0 && snap.disk_percent <= 100.0);
+        let temp = snap.cpu_temperature.expect("AppleSMC CPU temperature should be readable");
+        assert!(temp > 15.0 && temp < 110.0, "unexpected temp: {temp}");
     }
 }
